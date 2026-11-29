@@ -51,7 +51,6 @@ struct xkb_state;
 // Identifies the object a dispatched event belongs to.
 typedef enum {
     WaylandObjectRegistry = 1,
-    WaylandObjectWmBase,
     WaylandObjectSeat,
     WaylandObjectOutput,
     WaylandObjectSurface,
@@ -59,8 +58,6 @@ typedef enum {
     WaylandObjectToplevel,
     WaylandObjectPopup,
     WaylandObjectDecoration,
-    WaylandObjectFrameCallback,
-    WaylandObjectBuffer,
     WaylandObjectFractionalScale,
     WaylandObjectLockedPointer,
     WaylandObjectRelativePointer,
@@ -107,7 +104,6 @@ struct wl_proxy *WaylandCreateObject(struct wl_proxy *proxy, uint32_t opcode,
     WaylandAppMenu *_appMenu;
     BOOL _eglAvailable;
     struct wl_proxy *_shm;
-    struct wl_proxy *_wmBase;
     struct wl_proxy *_decorationManager;
     // wlr-layer-shell, when the compositor has it: the menu bar is a layer surface.
     struct wl_proxy *_layerShell;

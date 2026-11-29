@@ -162,6 +162,7 @@ static void sendRequest(struct wl_proxy *proxy, uint32_t opcode, uint32_t flags)
     [_cgsWindow setToplevelHeldBack: NO];
     [_context release];
     _context = nil;
+    [_cgsWindow discardPresentedBacking];
 
     [_delegate platformWindowDidInvalidateCGContext: self];
     _delegate = nil;
@@ -216,12 +217,9 @@ static void sendRequest(struct wl_proxy *proxy, uint32_t opcode, uint32_t flags)
         _surface = (struct wl_proxy *) [_cgsWindow nativeWindow];
         if (_surface != NULL)
             WL.wl_proxy_add_dispatcher(_surface, WaylandDispatch, (void *) (uintptr_t) WaylandObjectSurface, self);
-        _fractionalScale = [_display newFractionalScaleForSurface: _surface owner: (id)self];
-        if (_fractionalScale) {
-            union wl_argument viewportArgs[] = {{.o = NULL}, {.o = (struct wl_object *)_surface}};
-            _viewport = WaylandCreateObject(_display->_viewporter, WP_VIEWPORTER_GET_VIEWPORT,
-                &wp_viewport_interface, viewportArgs, 0, nil);
-        }
+        // The window system window makes the fractional-scale and viewport objects of the surface, which it also shows the
+        // backing through; asking for the preferred scale makes them.
+        [_cgsWindow toplevelPreferredScale120];
         WaylandColorManager *color = [_display colorManager];
         if (color != nil && _surfaceFeedback == NULL)
             _surfaceFeedback = [color newSurfaceFeedbackForSurface: _surface];
@@ -361,10 +359,12 @@ static void sendRequest(struct wl_proxy *proxy, uint32_t opcode, uint32_t flags)
     return _surfaceCommitted;
 }
 
+// Commits the state of a window that shows content (its decorations, its icon, its content type): the window system window
+// sends the commit, as it sends the frames.
 - (void) commitSurface {
     if (_surface == NULL)
         return;
-    sendRequest(_surface, WP_SURFACE_COMMIT, 0);
+    [_cgsWindow commitToplevelStateChanges];
     _surfaceCommitted = YES;
 }
 
@@ -409,11 +409,10 @@ static void sendRequest(struct wl_proxy *proxy, uint32_t opcode, uint32_t flags)
         sendRequest(_dialog, XDG_DIALOG_DESTROY, WL_MARSHAL_FLAG_DESTROY);
     _dialog = NULL;
     _dialogModal = NO;
-    if (_fractionalScale) sendRequest(_fractionalScale, WP_FRACTIONAL_DESTROY, WL_MARSHAL_FLAG_DESTROY);
-    if (_viewport) sendRequest(_viewport, WP_VIEWPORT_DESTROY, WL_MARSHAL_FLAG_DESTROY);
-    // The surface is the window system window's: it is destroyed with that window, or when it makes another.
+    // The surface is the window system window's: it is destroyed with that window, or when it makes another (which also
+    // ends its fractional-scale and viewport objects).
     [[_display renderManager] destroySurface: _surface];
-    _fractionalScale = _viewport = _surface = NULL;
+    _surface = NULL;
     _surfaceCommitted = NO;
 }
 
@@ -506,8 +505,15 @@ static void sendRequest(struct wl_proxy *proxy, uint32_t opcode, uint32_t flags)
 
 - (void) keyboardFocusLeft {
     NSWindow *delegate = _delegate;
+    // Another client has the focus: the activation this window asked for is not coming.
+    _keyRequested = NO;
     if (delegate != nil && !_activated && [delegate _isActive])
         [delegate platformWindowDeactivated: self checkForAppDeactivation: NO];
+}
+
+// Whether the window was asked to become the key window, is shown, and the compositor has not activated it yet.
+- (BOOL) awaitsActivation {
+    return _keyRequested && _shouldBeMapped && !_activated && !_invalidated;
 }
 
 // The compositor activated the window, or it is the key window of a window that is never shown: it comes first in the
@@ -671,7 +677,11 @@ static void sendRequest(struct wl_proxy *proxy, uint32_t opcode, uint32_t flags)
     [self scheduleScaleUpdate];
     if (_subwindowRedrawNeeded) [self scheduleSubwindowRedraw];
     _configured = NO;
-    _needsPresent = _context != nil;
+    // A window that is not mapped takes no configure; the size the application set before it is mapped is the one the first
+    // configure of the role answers, so no older state is left to guard against.
+    _appSizeUncommitted = NO;
+    // What the window drew before it was mapped is shown with its first frame.
+    [self presentBacking];
     if (surfaceRenewed) {
         for (NSValue *value in _subwindows)
             [(WaylandSubWindow *) [value pointerValue] parentSurfaceReplaced];
@@ -733,23 +743,6 @@ static void sendRequest(struct wl_proxy *proxy, uint32_t opcode, uint32_t flags)
                                            objectPath: [_display applicationMenuObjectPath]];
 }
 
-- (void) discardBuffer: (struct WaylandBuffer *) buffer {
-    if (buffer->buffer != NULL) {
-        [[_display renderManager] bufferDestroyed: buffer->buffer];
-        sendRequest(buffer->buffer, WP_BUFFER_DESTROY, WL_MARSHAL_FLAG_DESTROY);
-    }
-    if (buffer->data != NULL)
-        munmap(buffer->data, buffer->size);
-    if (buffer->surface != NULL)
-        CFRelease(buffer->surface);
-    memset(buffer, 0, sizeof(*buffer));
-}
-
-- (void) destroyBuffers {
-    for (int i = 0; i < 2; i++)
-        [self discardBuffer: &_buffers[i]];
-}
-
 // Unmapping an xdg surface requires a new configure sequence before it can be
 // shown again, so the role objects are destroyed and created again on show.
 - (BOOL) isPopupWaitingForParent { return _popupWaitingForParent; }
@@ -770,10 +763,6 @@ static void sendRequest(struct wl_proxy *proxy, uint32_t opcode, uint32_t flags)
 
     [_display unmapPopupsForParent: self];
 
-    if (_frameCallback != NULL) {
-        WL.wl_proxy_destroy(_frameCallback);
-        _frameCallback = NULL;
-    }
     if (_popup != NULL) {
         _popup = NULL;
         [_popupParent release];
@@ -791,7 +780,6 @@ static void sendRequest(struct wl_proxy *proxy, uint32_t opcode, uint32_t flags)
     _surfaceCommitted = YES;
     _toplevel = _xdgSurface = _layerSurface = NULL;
     [_surfaceOutputs removeAllObjects];
-    [self destroyBuffers];
 
     _mapped = NO;
     [self updateIdleInhibitor];
@@ -815,6 +803,7 @@ static void sendRequest(struct wl_proxy *proxy, uint32_t opcode, uint32_t flags)
     // The tracker survives hiding: _frame keeps the fullscreen size, so the size
     // from before fullscreen would be lost if the next map saved it again.
     _pendingFullscreen = _fullscreenRecheckPending = NO;
+    _appSizeUncommitted = NO;
     _fullscreenReported = NO;
     [self updateShortcutsInhibitor];
     [self updateContentType];
@@ -1000,7 +989,10 @@ static void sendRequest(struct wl_proxy *proxy, uint32_t opcode, uint32_t flags)
         return;
     [self updateDecorationMode];
     [self updateClientDecorationLayout];
-    if (!_configured || [self wantsClientDecoration] == _clientDecorated) {
+    // A compositor that was asked which side draws the frame answers with a configure, which applies the new mode
+    // (see -applyConfigure); until then the mode it reported last is not what the window will have.
+    if (!_configured || [_cgsWindow toplevelAwaitsDecorationAnswer] ||
+        [self wantsClientDecoration] == _clientDecorated) {
         [_display flush];
         return;
     }
@@ -1362,6 +1354,10 @@ static int32_t WaylandToplevelLimit(CGFloat limit, CGFloat decoration) {
     BOOL sized = !NSEqualSizes(frame.size, _frame.size);
     [self invalidateContextWithNewSize: frame.size];
     _frame = frame;
+    // A configure received before a commit of this size answers an older state (see -configured:).
+    if (sized && _configured) {
+        _appSizeUncommitted = YES;
+    }
     // The application chose a new size: leaving fullscreen returns to it, even
     // when the compositor answers unset_fullscreen with the size it remembered.
     if (sized)
@@ -1449,11 +1445,6 @@ static int32_t WaylandToplevelLimit(CGFloat limit, CGFloat decoration) {
         refresh = MAX(refresh, [_display refreshForOutput: [output pointerValue]]);
     return refresh;
 }
-- (void) preferredScaleChanged: (uint32_t) scale120 {
-    if (!_fractionalScale || scale120 == 0 || scale120 == _preferredScale120) return;
-    _preferredScale120 = scale120;
-    [self scheduleScaleUpdate];
-}
 - (NSSize) logicalSurfaceSize {
     return NSMakeSize(ceil(_frame.size.width) + (_clientDecorated ? 2 * WaylandBorder : 0),
         ceil(_frame.size.height) + (_clientDecorated ? 2 * WaylandBorder + WaylandTitleHeight : 0));
@@ -1476,8 +1467,9 @@ static int32_t WaylandToplevelLimit(CGFloat limit, CGFloat decoration) {
         if (self->_display->_compositorVersion >= 3)
             for (NSValue *output in self->_surfaceOutputs)
                 scale = MAX(scale, [self->_display scaleForOutput: [output pointerValue]]);
-        uint32_t render = self->_fractionalScale && self->_preferredScale120
-            ? WaylandIntegralScale120(self->_preferredScale120) : (uint32_t)MIN((uint64_t)scale * 120, UINT32_MAX);
+        uint32_t preferred = [self->_cgsWindow toplevelPreferredScale120];
+        uint32_t render = preferred != 0
+            ? WaylandIntegralScale120(preferred) : (uint32_t)MIN((uint64_t)scale * 120, UINT32_MAX);
         if (scale == self->_bufferScale && render == self->_renderScale120) return;
         CGFloat oldScale = self->_renderScale120 / 120.0;
         self->_bufferScale = scale;
@@ -1485,7 +1477,7 @@ static int32_t WaylandToplevelLimit(CGFloat limit, CGFloat decoration) {
         [self updateSubwindows];
         [self->_context release];
         self->_context = nil;
-        self->_needsPresent = NO;
+        [self->_cgsWindow discardPresentedBacking];
         [self->_delegate platformWindowDidInvalidateCGContext: self];
         // The window and its views learn of the new scale before they redraw.
         if ([self->_delegate respondsToSelector: @selector(platformWindow:didChangeBackingScaleFrom:)])
@@ -1538,6 +1530,7 @@ static int32_t WaylandToplevelLimit(CGFloat limit, CGFloat decoration) {
         [self updateClientDecorationLayout];
         [_context release];
         _context = nil;
+        [_cgsWindow discardPresentedBacking];
         [_delegate platformWindowDidInvalidateCGContext: self];
     }
 }
@@ -1580,243 +1573,32 @@ static int32_t WaylandToplevelLimit(CGFloat limit, CGFloat decoration) {
         return;
     [self drawDecorations];
     O2ContextFlush(_context);
-    _needsPresent = YES;
-    [self presentIfPossible];
+    [self presentBacking];
 }
 
-- (struct WaylandBuffer *) bufferWithWidth: (int32_t) width
-                                    height: (int32_t) height
-                                    format: (uint32_t) format
-{
-    struct WaylandBuffer *reusable = NULL;
-
-    WaylandRenderManager *render = [_display renderManager];
-    for (int i = 0; i < 2; i++) {
-        struct WaylandBuffer *buffer = &_buffers[i];
-        // A dma-buf the compositor rejected cannot be attached again; rebuild it as shm.
-        if (buffer->buffer != NULL && [render bufferCreationFailed: buffer->buffer])
-            [self discardBuffer: buffer];
-        if (buffer->busy) {
-            // With explicit synchronization there is no wl_buffer.release event.
-            if ([render releasePointSignalledForBuffer: buffer->buffer])
-                buffer->busy = NO;
-            else
-                continue;
-        }
-        if (buffer->buffer != NULL && buffer->width == width &&
-            buffer->height == height && buffer->format == format)
-            return buffer;
-        if (reusable == NULL)
-            reusable = buffer;
-    }
-    // Both buffers are still in use: present again when one is released.
-    if (reusable == NULL)
-        return NULL;
-
-    if (width < 1 || height < 1 || width > INT32_MAX / 4 ||
-        height > INT32_MAX / (width * 4))
-        return NULL;
-
-    [self discardBuffer: reusable];
-
-    int32_t stride = width * 4;
-    size_t size = (size_t) stride * (size_t) height;
-
-    // When the compositor advertised a format/modifier we can import, keep the pixels in an
-    // IOSurface and let the host export its memory as a dma-buf. The same IOSurface backs every
-    // frame in this slot, so GPU contents survive between commits and the CPU view below stays
-    // coherent. Fall back to wl_shm whenever any step is unavailable.
-    uint32_t drmFormat = 0;
-    uint64_t modifier = 0;
-    BOOL needsAlpha = format == WP_SHM_FORMAT_ARGB8888;
-    // Onyx2D produces premultiplied 8-bit ARGB pixels. Request a wide format only when the
-    // producer supplies half-float pixels; a plain window buffer must stay 8-bit.
-    if ([render preferredFormat: &drmFormat modifier: &modifier forSurface: _surface
-                      needsAlpha: needsAlpha
-                     pixelFormat: WaylandRenderPixelFormat8Bit]) {
-        // GPU drivers that import a linear dma-buf need its rows to start at a multiple of the
-        // hardware pitch alignment (up to 256 bytes); a compositor that samples the buffer with
-        // a GPU shows a window sheared when its row length is not so aligned. Pad the rows of
-        // the surface: the compositor is given the real stride of the surface, and the pixel
-        // copy below already honours it.
-        size_t pitch = ((size_t) stride + 255) & ~(size_t) 255;
-        size_t surfaceSize = pitch * (size_t) height;
-        size_t pageSize = (size_t) getpagesize();
-        size_t allocSize = (size_t) ((surfaceSize + pageSize - 1) / pageSize) * pageSize;
-        if (allocSize >= surfaceSize) {
-            NSMutableDictionary *properties = [NSMutableDictionary dictionary];
-            [properties setObject: [NSNumber numberWithInt: width] forKey: (id) kIOSurfaceWidth];
-            [properties setObject: [NSNumber numberWithInt: height] forKey: (id) kIOSurfaceHeight];
-            [properties setObject: [NSNumber numberWithUnsignedInt: 4]
-                           forKey: (id) kIOSurfaceBytesPerElement];
-            [properties setObject: [NSNumber numberWithUnsignedLong: pitch]
-                           forKey: (id) kIOSurfaceBytesPerRow];
-            [properties setObject: [NSNumber numberWithUnsignedLongLong: allocSize]
-                           forKey: (id) kIOSurfaceAllocSize];
-            [properties setObject: [NSNumber numberWithUnsignedInt: 'BGRA']
-                           forKey: (id) kIOSurfacePixelFormat];
-
-            IOSurfaceRef surface = IOSurfaceCreate((CFDictionaryRef) properties);
-            if (surface != NULL) {
-                struct wl_proxy *proxy =
-                        [render newBufferForIOSurface: surface
-                                               format: drmFormat
-                                             modifier: modifier
-                                            forSurface: _surface
-                                                width: width
-                                               height: height
-                                               offset: 0
-                                               stride: (uint32_t) pitch];
-                if (proxy != NULL) {
-                    // create_immed has no dispatcher of its own. Without explicit synchronization
-                    // the compositor still sends wl_buffer.release, which frees this slot.
-                    WL.wl_proxy_add_dispatcher(proxy, WaylandDispatch,
-                                               (void *) (uintptr_t) WaylandObjectBuffer, self);
-                    reusable->buffer = proxy;
-                    reusable->surface = surface;
-                    reusable->width = width;
-                    reusable->height = height;
-                    reusable->format = format;
-                    reusable->drmFormat = drmFormat;
-                    reusable->modifier = modifier;
-                    return reusable;
-                }
-                CFRelease(surface);
-            }
-        }
-    }
-
-    if (_display->_shm == NULL)
-        return NULL;
-    int fd = WaylandCreateAnonymousFile(size);
-    if (fd < 0) {
-        NSLog(@"Wayland backend: cannot allocate a %dx%d window buffer", width,
-              height);
-        return NULL;
-    }
-
-    void *data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (data == MAP_FAILED) {
-        NSLog(@"Wayland backend: cannot map a %dx%d window buffer: %s", width,
-              height, strerror(errno));
-        close(fd);
-        return NULL;
-    }
-
-    // libwayland duplicates the descriptor when it marshals the request.
-    union wl_argument poolArgs[3] = {{.o = NULL}, {.h = fd}, {.i = (int32_t) size}};
-    struct wl_proxy *pool = WaylandCreateObject(_display->_shm, WP_SHM_CREATE_POOL,
-                                                &wl_shm_pool_interface, poolArgs,
-                                                0, nil);
-    close(fd);
-
-    union wl_argument bufferArgs[6] = {{.o = NULL},    {.i = 0},
-                                       {.i = width},   {.i = height},
-                                       {.i = stride},  {.u = format}};
-    struct wl_proxy *proxy = WaylandCreateObject(pool, WP_SHM_POOL_CREATE_BUFFER,
-                                                 &wl_buffer_interface, bufferArgs,
-                                                 WaylandObjectBuffer, self);
-    sendRequest(pool, WP_SHM_POOL_DESTROY, WL_MARSHAL_FLAG_DESTROY);
-
-    reusable->buffer = proxy;
-    reusable->data = data;
-    reusable->size = size;
-    reusable->width = width;
-    reusable->height = height;
-    reusable->format = format;
-    return reusable;
-}
-
-// Copies the current content into a shm buffer and commits it, at most once
-// per frame callback.
-- (void) presentIfPossible {
-    if (!_needsPresent || !_mapped || !_configured || _configureUpdatePending || _frameCallback != NULL ||
-        [_cgsWindow toplevelFullscreenSettling] || _context == nil)
+// Gives the window system window the backing and the scale it was drawn at. The window system window keeps them and shows
+// the backing, at most once per frame callback, when the window is ready for a frame (it is mapped, its configure is applied
+// and no change of fullscreen waits for the compositor); the backing is copied once, into the buffer of that frame.
+- (void) presentBacking {
+    if (_context == nil)
         return;
-
     O2Surface *surface = [_context surface];
     size_t width = O2SurfaceGetWidth(surface);
     size_t height = O2SurfaceGetHeight(surface);
-    size_t sourceStride = O2SurfaceGetBytesPerRow(surface);
     const uint8_t *pixels = O2SurfaceGetPixelBytes(surface);
-    if (pixels == NULL || width == 0 || height == 0 || sourceStride < width * 4)
+    size_t stride = O2SurfaceGetBytesPerRow(surface);
+    if (pixels == NULL || width == 0 || height == 0 || stride < width * 4)
         return;
-
-    // Onyx2D's premultiplied, little-endian ARGB is wl_shm's ARGB8888.
-    uint32_t format = _isOpaque ? WP_SHM_FORMAT_XRGB8888 : WP_SHM_FORMAT_ARGB8888;
-    struct WaylandBuffer *buffer = [self bufferWithWidth: (int32_t) width
-                                                  height: (int32_t) height
-                                                  format: format];
-    if (buffer == NULL) {
-        // An explicitly synchronized buffer has no wl_buffer.release event. When its timeline has
-        // not been signalled yet, ask for another frame callback instead of waiting forever for an
-        // event the compositor will not send.
-        BOOL waitingForExplicitRelease = NO;
-        for (int i = 0; i < 2; i++)
-            if (_buffers[i].busy && _buffers[i].surface != NULL)
-                waitingForExplicitRelease = YES;
-        if (waitingForExplicitRelease && _frameCallback == NULL) {
-            union wl_argument args[1] = {{.o = NULL}};
-            _frameCallback = WaylandCreateObject(_surface, WP_SURFACE_FRAME,
-                                                 &wl_callback_interface, args,
-                                                 WaylandObjectFrameCallback, self);
-            [_display flush];
-        }
-        return;
-    }
-
-    // Both start with the top row. An IOSurface's stride can differ from the tight shm stride.
-    if (buffer->surface != NULL) {
-        if (IOSurfaceLock(buffer->surface, 0, NULL) != kIOSurfaceSuccess)
-            return;
-        uint8_t *destination = (uint8_t *) IOSurfaceGetBaseAddressOfPlane(buffer->surface, 0);
-        size_t destinationStride = IOSurfaceGetBytesPerRowOfPlane(buffer->surface, 0);
-        if (destination != NULL && destinationStride >= width * 4) {
-            for (size_t row = 0; row < height; row++)
-                memcpy(destination + row * destinationStride,
-                       pixels + row * sourceStride, width * 4);
-        }
-        IOSurfaceUnlock(buffer->surface, 0, NULL);
-    } else {
-        for (size_t row = 0; row < height; row++)
-            memcpy((uint8_t *) buffer->data + row * width * 4,
-                   pixels + row * sourceStride, width * 4);
-    }
-
-    union wl_argument args[4] = {{.o = (struct wl_object *) buffer->buffer},
-                                 {.i = 0},
-                                 {.i = 0}};
-    if (_display->_compositorVersion >= 3) {
-        union wl_argument scale[1] = {{.i = _fractionalScale ? 1 : _bufferScale}};
-        WaylandMarshal(_surface, WP_SURFACE_SET_BUFFER_SCALE, NULL, 0, scale);
-    }
-    NSSize logical = [self logicalSurfaceSize];
-    if (_viewport) {
-        union wl_argument destination[] = {{.i = (int32_t)logical.width}, {.i = (int32_t)logical.height}};
-        WaylandMarshal(_viewport, WP_VIEWPORT_SET_DESTINATION, NULL, 0, destination);
-    }
-    WaylandMarshal(_surface, WP_SURFACE_ATTACH, NULL, 0, args);
-
-    args[0].i = 0;
-    args[1].i = 0;
-    args[2].i = _display->_compositorVersion >= 4 ? (int32_t)width : (int32_t)logical.width;
-    args[3].i = _display->_compositorVersion >= 4 ? (int32_t)height : (int32_t)logical.height;
-    WaylandMarshal(_surface,
-                   _display->_compositorVersion >= 4 ? WP_SURFACE_DAMAGE_BUFFER
-                                                     : WP_SURFACE_DAMAGE,
-                   NULL, 0, args);
-
-    args[0].o = NULL;
-    _frameCallback = WaylandCreateObject(_surface, WP_SURFACE_FRAME,
-                                         &wl_callback_interface, args,
-                                         WaylandObjectFrameCallback, self);
-
-    // fifo (and explicit sync for a dma-buf buffer, if one was attached) must be set before commit.
-    [[_display renderManager] beginFrameForSurface: _surface buffer: buffer->buffer];
-    [self commitSurface];
-    buffer->busy = YES;
-    _needsPresent = NO;
-    [_display flush];
+    [_cgsWindow setPresentedBackingScale: _renderScale120
+                            integerScale: _bufferScale
+                             logicalSize: NSSizeToCGSize([self logicalSurfaceSize])];
+    [_cgsWindow presentBackingBytes: pixels
+                              width: width
+                             height: height
+                        bytesPerRow: stride
+                             damage: CGRectMake(0, 0, width, height)
+                             opaque: _isOpaque
+                              owner: _context];
 }
 
 #pragma mark - Events
@@ -1838,21 +1620,6 @@ static int32_t WaylandToplevelLimit(CGFloat limit, CGFloat decoration) {
     case WaylandObjectToplevelSession:
         // The event only says the compositor used the state saved under this name; the state itself
         // arrives with the following configure, which is handled as an ordinary toplevel configure.
-        break;
-
-    case WaylandObjectFrameCallback:
-        if (proxy == _frameCallback) {
-            WL.wl_proxy_destroy(_frameCallback);
-            _frameCallback = NULL;
-            [self presentIfPossible];
-        }
-        break;
-
-    case WaylandObjectBuffer:
-        for (int i = 0; i < 2; i++)
-            if (_buffers[i].buffer == proxy)
-                _buffers[i].busy = NO;
-        [self presentIfPossible];
         break;
 
     default:
@@ -1909,12 +1676,8 @@ static void WaylandWindowToplevelEvent(CGSWindow *window, const CGSToplevelEvent
         // The compositor dropped the relation with the parent: a dialog needs one.
         [self updateDialogForToplevel];
         break;
-    case kCGSToplevelEventFullscreenSettled:
-        // The compositor answered a request for fullscreen: the content can be drawn at the size it chose.
-        [_display performAfterDispatch: ^{
-          if (!self->_invalidated)
-              [self presentIfPossible];
-        }];
+    case kCGSToplevelEventPreferredScaleChanged:
+        [self scheduleScaleUpdate];
         break;
     default:
         break;
@@ -1967,6 +1730,25 @@ static void WaylandWindowToplevelEvent(CGSWindow *window, const CGSToplevelEvent
     _pendingActivated = configure->activated;
     _pendingMaximized = configure->maximized;
     _pendingFullscreen = configure->fullscreen;
+    _pendingTiled = configure->tiled;
+    // The size the application asked for with -setFrame: is its own until it has been committed: a configure that is received
+    // before that was made before the compositor could see the size (the compositor learns of a size from the commit, and
+    // the events of a connection come in the order they were sent), so it answers an older state: a window that was made
+    // smaller and is configured again when its size limits are sent with the next commit, as a compositor that has a minimum
+    // size does, for instance. A configure received after the commit may answer it (a compositor that clamps the size it saw),
+    // and is obeyed. A window that is occluded gets no frame callbacks and may not commit what the application asked for, and
+    // the compositor may ask for any size meanwhile: it takes configures as it always did.
+    if (_appSizeUncommitted) {
+        CGSize committed = [_cgsWindow presentedBackingLogicalSize];
+        NSSize logical = [self logicalSurfaceSize];
+        if ((committed.width == (int32_t) logical.width && committed.height == (int32_t) logical.height) ||
+            [_cgsWindow toplevelIsOccluded])
+            _appSizeUncommitted = NO;
+    }
+    _pendingOlderThanAppSize = _appSizeUncommitted;
+    _pendingResizing = configure->resizing;
+    // Configures that are applied together answer the changes of all of them.
+    _pendingAnswersDecoration = _pendingAnswersDecoration || configure->answersDecorationRequest;
     if (_popup != NULL) {
         _pendingPopupX = configure->popupX;
         _pendingPopupY = configure->popupY;
@@ -2025,11 +1807,17 @@ static void WaylandWindowToplevelEvent(CGSWindow *window, const CGSToplevelEvent
     BOOL clientDecorated = [self wantsClientDecoration];
     BOOL decorationChanged = clientDecorated != _clientDecorated;
     _clientDecorated = clientDecorated;
+    if (decorationChanged && _configured && !_pendingMaximized && !_pendingFullscreen && !_pendingTiled &&
+        !_pendingResizing && _popupParent == nil) {
+        // The frame keeps its size: the surface gets or loses the client-side frame around it.
+        _pendingWidth = (int32_t) ceil(_frame.size.width) + (clientDecorated ? 2 * WaylandBorder : 0);
+        _pendingHeight = (int32_t) ceil(_frame.size.height) + (clientDecorated ? 2 * WaylandBorder + WaylandTitleHeight : 0);
+    }
     _maximized = _pendingMaximized;
     if (decorationChanged) {
         [_context release];
         _context = nil;
-        _needsPresent = NO;
+        [_cgsWindow discardPresentedBacking];
         [_delegate platformWindowDidInvalidateCGContext: self];
         [self updateSizeLimits];
     }
@@ -2039,6 +1827,16 @@ static void WaylandWindowToplevelEvent(CGSWindow *window, const CGSToplevelEvent
             _pendingWidth - (_clientDecorated ? 2 * WaylandBorder : 0),
             _pendingHeight - (_clientDecorated ? 2 * WaylandBorder + WaylandTitleHeight : 0),
             &width, &height);
+    // A window that cannot be resized keeps the size it asked for (its minimum and maximum size are both that
+    // size). A compositor may still configure another one, for instance after the work area changed when a
+    // layer-shell bar appeared; xdg-shell lets the client choose the surface size, and following the compositor
+    // here would draw a window of the new size around content that stays the old size, leaving an unpainted strip.
+    if (_popupParent == nil && !_pendingFullscreen && !_pendingMaximized &&
+        !(_styleMask & NSWindowStyleMaskResizable) && _frame.size.width > 0 && _frame.size.height > 0)
+    {
+        width = WaylandFullscreenRound(_frame.size.width);
+        height = WaylandFullscreenRound(_frame.size.height);
+    }
     BOOL firstConfigure = !_configured;
     _configured = YES;
     if (firstConfigure) {
@@ -2064,7 +1862,21 @@ static void WaylandWindowToplevelEvent(CGSWindow *window, const CGSToplevelEvent
         _frame.origin = origin;
         [self syncCGFrame];
     }
-    if (width > 0 && height > 0 &&
+    // On a floating window a configure is not a request for a size when it carries the size the compositor already
+    // knows (the surface it saw committed last: it answers a mode, a state or an activation change), and neither is
+    // a size the compositor chose while it handled our request for the decoration mode (the configures that come
+    // before its answer to the sync that follows the request): a compositor that draws the title bar takes it out
+    // of the old frame. The client keeps the size it chose since, and the compositor sees it at the next commit. A compositor that
+    // resizes the window to another size is obeyed, also back to a size of the past. Where xdg-shell makes the
+    // size binding (maximized, fullscreen, tiled, being resized) the size is always taken. Neither is a configure that was
+    // received before the commit of the size the application set with -setFrame: (see -configured:).
+    BOOL binding = _popupParent != nil || _pendingFullscreen || _pendingMaximized || _pendingTiled || _pendingResizing;
+    CGSize committed = [_cgsWindow presentedBackingLogicalSize];
+    BOOL known = committed.width > 0 && _pendingWidth == (int32_t) committed.width && _pendingHeight == (int32_t) committed.height;
+    BOOL appSizeNewer = !binding && _pendingOlderThanAppSize;
+    BOOL notARequest = !binding && (_pendingAnswersDecoration || known || appSizeNewer);
+    _pendingAnswersDecoration = _pendingOlderThanAppSize = NO;
+    if (width > 0 && height > 0 && !notARequest &&
         (width != WaylandFullscreenRound(_frame.size.width) ||
          height != WaylandFullscreenRound(_frame.size.height)))
     {
@@ -2075,6 +1887,7 @@ static void WaylandWindowToplevelEvent(CGSWindow *window, const CGSToplevelEvent
         frame.size = NSMakeSize(width, height);
         [self invalidateContextWithNewSize: frame.size];
         _frame = frame;
+        _appSizeUncommitted = NO;
         [self syncCGFrame];
         sized = YES;
     }
@@ -2106,6 +1919,10 @@ static void WaylandWindowToplevelEvent(CGSWindow *window, const CGSToplevelEvent
 
     BOOL activationChanged = _pendingActivated != _activated;
     BOOL activated = _pendingActivated;
+    // The compositor answered a request for the focus without activating the window (it may refuse, or give the
+    // focus elsewhere): the window no longer awaits the activation. The first configure only maps the window.
+    if (!firstConfigure && !activated)
+        _keyRequested = NO;
     _activated = activated;
 
     if (firstConfigure || sized || moved || activationChanged || decorationChanged) {
@@ -2140,7 +1957,8 @@ static void WaylandWindowToplevelEvent(CGSWindow *window, const CGSToplevelEvent
         }];
     }
 
-    [self presentIfPossible];
+    // The window system window may show the backing again: the size the compositor chose is applied.
+    [_cgsWindow toplevelConfigureApplied];
 }
 
 // Whether the compositor currently holds the window fullscreen.

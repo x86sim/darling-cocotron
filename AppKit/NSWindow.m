@@ -510,6 +510,7 @@ static void runPendingSourcesDuringDrag(NSTimeInterval budget) {
 @optional
 - (BOOL) isFullScreen;
 - (BOOL) takeKeyRequest;
+- (BOOL) awaitsActivation;
 - (BOOL) isFullyTransparent;
 - (void) presentationChanged;
 @end
@@ -699,8 +700,31 @@ static NSString *menuBarStylePreference(void) {
 
 /* This method is Cococtron specific and can be override by subclasses, do not
  * change method name. */
+// Whether the strip has a menu to show: a window that has the application's menu (or its own, set with -setMenu:) with
+// no items shows nothing, so it reserves no strip for it either.
+- (BOOL) _hasMenuItemsToShow {
+    NSMenu *menu = NS_EXTRA(NSWindow, self)->_menuView != nil ? NS_EXTRA(NSWindow, self)->_menu : [NSApp mainMenu];
+
+    return [menu numberOfItems] > 0;
+}
+
+// Whether the window's style leaves room for the strip, with or without a menu to put in it.
+- (BOOL) _menuStripPossible {
+    return [[self class] hasMainMenuForStyleMask: NS_EXTRA(NSWindow, self)->_styleMask] &&
+           ![self _hasInvisibleTitlebarForStyleMask: NS_EXTRA(NSWindow, self)->_styleMask];
+}
+
 - (BOOL) hasMainMenu {
-    return [[self class] hasMainMenuForStyleMask: NS_EXTRA(NSWindow, self)->_styleMask];
+    // A window that shows no title bar of its own (the application's content covers the title bar area) has
+    // no room for the strip either, as with a full-size content view: the frame is the content. Nor is there
+    // a strip when there is no menu item to show.
+    return [self _menuStripPossible] && [self _hasMenuItemsToShow];
+}
+
+// The strip a window of this class and style takes out of the frame while the application's main menu has items.
+// The class-level frame computations use it, as they run before there is a window to ask.
++ (BOOL) _reservesMenuStripForStyleMask: (NSWindowStyleMask) styleMask {
+    return [self hasMainMenuForStyleMask: styleMask] && [[NSApp mainMenu] numberOfItems] > 0;
 }
 
 + (NSRect) frameRectForContentRect: (NSRect) contentRect
@@ -709,7 +733,7 @@ static NSString *menuBarStylePreference(void) {
     NSRect result = [[NSDisplay currentDisplay] outsetRect: contentRect
                             forNativeWindowBorderWithStyle: styleMask];
 
-    if ([self hasMainMenuForStyleMask: styleMask])
+    if ([self _reservesMenuStripForStyleMask: styleMask])
         result.size.height += [NSMainMenuView menuHeight];
 
     return result;
@@ -721,7 +745,7 @@ static NSString *menuBarStylePreference(void) {
     NSRect result = [[NSDisplay currentDisplay] insetRect: frameRect
                            forNativeWindowBorderWithStyle: styleMask];
 
-    if ([self hasMainMenuForStyleMask: styleMask])
+    if ([self _reservesMenuStripForStyleMask: styleMask])
         result.size.height -= [NSMainMenuView menuHeight];
 
     return result;
@@ -952,7 +976,7 @@ static NSArray *onScreenWindowDescriptions(void) {
     [contentView
             setAutoresizingMask: NSViewWidthSizable | NSViewHeightSizable];
 
-    if ([self hasMainMenu]) {
+    if ([self _menuStripPossible]) {
         NSRect menuFrame = NSMakeRect(
                 contentViewFrame.origin.x, NSMaxY(contentViewFrame),
                 contentViewFrame.size.width, [NSMainMenuView menuHeight]);
@@ -964,6 +988,9 @@ static NSArray *onScreenWindowDescriptions(void) {
                                                      menu: NS_EXTRA(NSWindow, self)->_menu];
         [NS_EXTRA(NSWindow, self)->_menuView setAutoresizingMask: NSViewWidthSizable | NSViewMinYMargin];
         [_backgroundView addSubview: NS_EXTRA(NSWindow, self)->_menuView];
+        // The strip is there for a menu set later, and takes no room until there are items to show.
+        if (![self hasMainMenu])
+            [NS_EXTRA(NSWindow, self)->_menuView setHidden: YES];
     }
 
     [self setContentView: contentView];
@@ -1111,6 +1138,7 @@ static NSArray *onScreenWindowDescriptions(void) {
 
 - (void) _updatePlatformTitlebarKindForStyleMask: (NSUInteger) styleMask {
     [_platformWindow setTitlebarKind: [self _titlebarKindForStyleMask: styleMask]];
+    [self _updateMenuViewForInvisibleTitlebar];
 }
 
 - (void) setStyleMask: (NSWindowStyleMask) mask {
@@ -1120,7 +1148,7 @@ static NSArray *onScreenWindowDescriptions(void) {
     // What the frame adds around the content, and so the frame size limits, depend on the style.
     [self _sizeLimitsChanged];
 
-    [self _hideMenuViewIfNeeded];
+    // The strip stays while the new style has room for it (see -_updateMenuViewForInvisibleTitlebar).
     [self _updateMenuViewForFullScreen];
 
     [_backgroundView resizeSubviewsWithOldSize: [_backgroundView frame].size];
@@ -4697,6 +4725,32 @@ static const NSTimeInterval FullScreenConfirmationTimeout = 3.0;
     }
 }
 
+// The strip is taken out of a window that has no room for it (see -hasMainMenu: no title bar of its own, or a
+// style without one, or a full-size content view) and put back when it has. The frame shrinks or grows by the strip's
+// height, keeping its origin, so that it stays the frame of the same content. A window in full screen is left to
+// -_updateMenuViewForFullScreen.
+- (void) _updateMenuViewForInvisibleTitlebar {
+    NSView *menuView = NS_EXTRA(NSWindow, self)->_menuView;
+    NSUInteger styleMask = NS_EXTRA(NSWindow, self)->_styleMask;
+
+    if (menuView == nil || (styleMask & NSWindowStyleMaskFullScreen))
+        return;
+
+    if (![self hasMainMenu]) {
+        if (![menuView isHidden]) {
+            NSSize oldSize = [menuView frame].size;
+
+            [menuView setHidden: YES];
+            NS_EXTRA(NSWindow, self)->_menuViewHiddenForInvisibleTitlebar = YES;
+            [self _resizeWithOldMenuViewSize: oldSize];
+        }
+    } else if (NS_EXTRA(NSWindow, self)->_menuViewHiddenForInvisibleTitlebar || [menuView isHidden]) {
+        NS_EXTRA(NSWindow, self)->_menuViewHiddenForInvisibleTitlebar = NO;
+        [menuView setHidden: NO];
+        [self _resizeWithOldMenuViewSize: NSZeroSize];
+    }
+}
+
 - (void) _showMenuViewIfNeeded {
     if ([self hasMainMenu] && NS_EXTRA(NSWindow, self)->_menuView != nil && [NS_EXTRA(NSWindow, self)->_menuView isHidden]) {
         [NS_EXTRA(NSWindow, self)->_menuView setHidden: NO];
@@ -4705,19 +4759,27 @@ static const NSTimeInterval FullScreenConfirmationTimeout = 3.0;
 }
 
 - (void) setMenu: (NSMenu *) menu {
-    if (NS_EXTRA(NSWindow, self)->_menuView != nil) {
-        NSSize oldSize = [NS_EXTRA(NSWindow, self)->_menuView frame].size;
-        [NS_EXTRA(NSWindow, self)->_menuView setMenu: menu];
-        [self _resizeWithOldMenuViewSize: oldSize];
-    }
-
     [menu retain];
     [NS_EXTRA(NSWindow, self)->_menu release];
     NS_EXTRA(NSWindow, self)->_menu = menu;
+
+    if (NS_EXTRA(NSWindow, self)->_menuView != nil) {
+        [NS_EXTRA(NSWindow, self)->_menuView setMenu: menu];
+        // The strip appears with the first item and goes with the last one.
+        [self _updateMenuViewForInvisibleTitlebar];
+    }
 }
 
 - (NSMenu *) menu {
     return NS_EXTRA(NSWindow, self)->_menu;
+}
+
+// Whether the window system has been asked to give this window the input focus (it was made key and shown) and
+// has not answered yet.
+- (BOOL) _awaitsPlatformActivation {
+    id<NSWindowPlatformWindowQueries> platform = [self platformWindow];
+
+    return [platform respondsToSelector: @selector(awaitsActivation)] && [platform awaitsActivation];
 }
 
 - (BOOL) _isActive {

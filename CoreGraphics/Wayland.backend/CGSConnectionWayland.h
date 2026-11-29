@@ -92,6 +92,11 @@ typedef enum {
     CGSWaylandObjectTextInput,
     CGSWaylandObjectActivationToken,
     CGSWaylandObjectDragSource,
+    CGSWaylandObjectForeignToplevelManager,
+    CGSWaylandObjectForeignToplevelHandle,
+    CGSWaylandObjectFractionalScale, // the fractional-scale object of a UI layer window's surface
+    CGSWaylandObjectFrameCallback,   // the frame callback of a UI layer window's presented frame
+    CGSWaylandObjectPresentBuffer,   // one of the two buffers a UI layer window presents with
 } CGSWaylandObjectKind;
 
 // Displays: the connection describes them from wl_output, xdg-output (the compositor's logical
@@ -151,6 +156,10 @@ typedef enum {
     id _pointerDecoder;
     // The seat's touch screen, which decodes the fingers into CGEvents (CGSWaylandTouch).
     id _touchDecoder;
+    // The compositor's list of toplevels with their activation, where it offers one (CGSWaylandForeignToplevels).
+    id _foreignToplevels;
+    struct wl_proxy *_foreignToplevelManager;
+    uint32_t _foreignToplevelManagerName;
     // The tablet manager's tablet seats, which decode stylus tools into tablet CGEvents (CGSWaylandTablet).
     id _tabletDecoder;
     // The seat's text input, the compositor's input method for the windows (CGSWaylandInputMethod).
@@ -186,8 +195,8 @@ typedef enum {
     // The globals the pointer's cursor is made with (see CGSWaylandCursor): cursor-shape-v1 (the compositor draws
     // a named cursor) and fractional-scale-v1 (the scale of the cursor surface); NULL when the compositor offers
     // none.
-    struct wl_proxy *_cursorShapeManager, *_fractionalScaleManager;
-    uint32_t _cursorShapeManagerName, _fractionalScaleManagerName;
+    struct wl_proxy *_cursorShapeManager, *_fractionalScaleManager, *_viewporter;
+    uint32_t _cursorShapeManagerName, _fractionalScaleManagerName, _viewporterName;
     // IOPM assertions: the queue that asks IOKit about them, the notify(3) token of their change
     // notification, and whether this process holds one that keeps the display awake.
     dispatch_queue_t _assertionsQueue;
@@ -224,6 +233,9 @@ typedef enum {
 // compositor's events, where a request that waits for the compositor would nest in the dispatch. Blocks queued by
 // those blocks wait for the next pass. Main thread.
 - (void) performAfterDispatch: (void (^)(void)) block;
+// A toplevel of another client (or of this process) became the activated one, as the compositor lists them. When
+// this process has no window and no keyboard focus, the focus has gone to another client.
+- (void) foreignToplevelActivated;
 // A key or a button of the seat was pressed with the serial the compositor gave it: the clipboard can be set
 // with it, and what the process has to publish is published.
 - (void) inputPressedWithSerial: (uint32_t) serial;
@@ -251,6 +263,7 @@ typedef enum {
 // The cursor shape and fractional scale globals, NULL when the compositor offers none.
 - (struct wl_proxy *) cursorShapeManager;
 - (struct wl_proxy *) fractionalScaleManager;
+- (struct wl_proxy *) viewporter;
 // The largest scale (in 1/120) of the outputs, 120 at least.
 - (uint32_t) maximumOutputScale120;
 // YES while this process holds a power assertion that keeps the display awake. It is learned from
@@ -270,6 +283,8 @@ typedef enum {
 // The windows' input method (see CGSInputMethod.h): the text input of the seat.
 - (void) inputMethodWindowChanged: (CGSWindow *) window;
 - (void) inputMethodWindowUnmapped: (CGSWindow *) window;
+// The window's surface is being unmapped by the process.
+- (void) surfaceUnmapped: (struct wl_proxy *) surface;
 - (void) inputMethodWindowDestroyed: (uint32_t) windowID;
 // Asks the compositor, through xdg-activation, to focus a window of this process. The compositor decides: it may only mark
 // the window as wanting attention. The token carries the serial of the last key or button press when there is one,
@@ -295,6 +310,9 @@ typedef enum {
 // window of the application.
 - (BOOL) isDisplayOverlaySurface: (struct wl_proxy *) surface;
 - (struct wl_proxy *) displayOverlaySurface;
+// The wl_output of the display whose bounds contain the center of the rectangle (global coordinates, as
+// CGDisplayBounds() reports them), NULL when no display does.
+- (struct wl_proxy *) outputProxyForDisplayRect: (CGRect) rect;
 // Where a point of the surface is in global coordinates, when it is a surface of this connection's windows.
 - (BOOL) globalLocation: (CGPoint *) location ofSurface: (struct wl_proxy *) surface point: (CGPoint) point;
 // The uids of the active hot keys that a press of the virtual key keyCode, with the given modifier flags

@@ -19,6 +19,7 @@ if (WAYLAND_PROTOCOLS_USABLE AND WAYLAND_EGL_FOUND)
 		SOURCES
 			CGSConnectionWayland.m
 			CGSWaylandKeyboard.m
+			CGSWaylandForeignToplevels.m
 			CGSWaylandPointer.m
 			CGSWaylandCursor.m
 			CGSWaylandClipboard.m
@@ -30,6 +31,7 @@ if (WAYLAND_PROTOCOLS_USABLE AND WAYLAND_EGL_FOUND)
 			CGSWaylandKeymap.m
 			CGSWaylandOutputManager.m
 			CGSWindowWayland.m
+			CGSWindowWaylandPresent.m
 			CGSSurfaceWayland.m
 			# Dead keys and Compose sequences, shared with the X11 backend.
 			../CGSKeyCompose.m

@@ -154,10 +154,19 @@ typedef NS_OPTIONS(NSUInteger, NSMenuProperties) {
 // The size the menu has when it is shown as a pop-up, in points.
 @property(readonly) NSSize size;
 
+// The height of the menu bar when this is the application's main menu, 0 for any other menu.
+@property(readonly) CGFloat menuBarHeight;
+
 @end
 
 @interface NSObject (NSMenu_validateItem)
 - (BOOL) validateMenuItem: (NSMenuItem *) item;
+@end
+
+// Objects that validate menu items adopt this protocol (macOS 11); the NSObject category above is the
+// older informal form of it.
+@protocol NSMenuItemValidation <NSObject>
+- (BOOL) validateMenuItem: (NSMenuItem *) menuItem;
 @end
 
 @protocol NSMenuDelegate <NSObject>

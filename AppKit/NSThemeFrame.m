@@ -30,6 +30,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 @interface NSWindow (private)
 - (BOOL) hasMainMenu;
 + (BOOL) hasMainMenuForStyleMask: (NSUInteger) styleMask;
++ (BOOL) _reservesMenuStripForStyleMask: (NSUInteger) styleMask;
 @end
 
 @implementation NSThemeFrame
@@ -122,7 +123,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
     // contentRectForFrameRect subtracts it
 
     if ([[[self window] class]
-                hasMainMenuForStyleMask: [[self window] styleMask]]) {
+                _reservesMenuStripForStyleMask: [[self window] styleMask]]) {
         if (![[self window] hasMainMenu])
             contentFrame.size.height += [NSMainMenuView menuHeight];
     }
@@ -220,6 +221,14 @@ static const CGFloat NSThemeFrameTitlebarHeight = 22;
     NSPoint point = [self convertPoint: location fromView: nil];
     return [window _hasInvisibleTitlebarForStyleMask: [window styleMask]] &&
            point.y >= NSMaxY([self bounds]) - NSThemeFrameTitlebarHeight;
+}
+
+// The frame view is the window's own chrome: the press that activates a window
+// and lands on it, in the title bar area or on the background of a window that is
+// movable by it, drags the window at once, as pressing the title bar of an inactive
+// window does on macOS, instead of only activating it.
+- (BOOL) acceptsFirstMouse: (NSEvent *) event {
+    return YES;
 }
 
 - (void) mouseDown: (NSEvent *) event {

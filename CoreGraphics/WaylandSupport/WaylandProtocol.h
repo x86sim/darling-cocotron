@@ -85,6 +85,8 @@ extern const struct wl_interface zwlr_output_configuration_v1_interface;
 extern const struct wl_interface zwlr_output_configuration_head_v1_interface;
 extern const struct wl_interface zwlr_layer_shell_v1_interface;
 extern const struct wl_interface zwlr_layer_surface_v1_interface;
+extern const struct wl_interface zwlr_foreign_toplevel_manager_v1_interface;
+extern const struct wl_interface zwlr_foreign_toplevel_handle_v1_interface;
 extern const struct wl_interface org_kde_kwin_appmenu_manager_interface;
 extern const struct wl_interface org_kde_kwin_appmenu_interface;
 extern const struct wl_interface org_kde_plasma_shell_interface;
@@ -448,6 +450,15 @@ enum {
     WP_LAYER_ANCHOR_RIGHT = 8,
     WP_LAYER_KEYBOARD_ON_DEMAND = 2,
 
+    WP_FOREIGN_TOPLEVEL_MANAGER_STOP = 0,
+    WP_FOREIGN_TOPLEVEL_MANAGER_EV_TOPLEVEL = 0,
+    WP_FOREIGN_TOPLEVEL_MANAGER_EV_FINISHED = 1,
+    WP_FOREIGN_TOPLEVEL_HANDLE_DESTROY = 7,
+    WP_FOREIGN_TOPLEVEL_HANDLE_EV_STATE = 4,
+    WP_FOREIGN_TOPLEVEL_HANDLE_EV_DONE = 5,
+    WP_FOREIGN_TOPLEVEL_HANDLE_EV_CLOSED = 6,
+    WP_FOREIGN_TOPLEVEL_STATE_ACTIVATED = 2,
+
     WP_APPMENU_MANAGER_CREATE = 0,
     WP_APPMENU_MANAGER_RELEASE = 1, /* version 2 */
     WP_APPMENU_SET_ADDRESS = 0,
@@ -706,6 +717,11 @@ enum {
     WP_TOPLEVEL_STATE_ACTIVATED = 4,
     WP_TOPLEVEL_STATE_MAXIMIZED = 1,
     WP_TOPLEVEL_STATE_FULLSCREEN = 2,
+    WP_TOPLEVEL_STATE_RESIZING = 3,
+    WP_TOPLEVEL_STATE_TILED_LEFT = 5,
+    WP_TOPLEVEL_STATE_TILED_RIGHT = 6,
+    WP_TOPLEVEL_STATE_TILED_TOP = 7,
+    WP_TOPLEVEL_STATE_TILED_BOTTOM = 8,
     WP_TOPLEVEL_STATE_SUSPENDED = 9, /* xdg_toplevel version 6 */
     WP_TOPLEVEL_STATE_CONSTRAINED_LEFT = 10, /* xdg_toplevel version 7 */
     WP_TOPLEVEL_STATE_CONSTRAINED_RIGHT = 11,

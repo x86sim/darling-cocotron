@@ -283,6 +283,10 @@ const CFStringRef kCGSWindowTitle = CFSTR("WindowTitle");
     return kCGErrorNotImplemented;
 }
 
+- (BOOL) toplevelAwaitsDecorationAnswer {
+    return NO;
+}
+
 - (CGError) setToplevelClientDecorationLayout: (const CGSToplevelDecorationLayout *) layout {
     return kCGErrorNotImplemented;
 }
@@ -419,6 +423,36 @@ const CFStringRef kCGSWindowTitle = CFSTR("WindowTitle");
 }
 
 - (void) presentRect: (CGRect) rect {
+}
+
+- (BOOL) presentBackingBytes: (const void *) bytes
+                       width: (size_t) width
+                      height: (size_t) height
+                 bytesPerRow: (size_t) rowBytes
+                      damage: (CGRect) damage
+                      opaque: (BOOL) opaque
+                       owner: (id) owner {
+    return NO;
+}
+
+- (void) discardPresentedBacking {
+}
+
+- (void) setPresentedBackingScale: (uint32_t) scale120 integerScale: (int32_t) integerScale logicalSize: (CGSize) logicalSize {
+}
+
+- (CGSize) presentedBackingLogicalSize {
+    return CGSizeZero;
+}
+
+- (uint32_t) toplevelPreferredScale120 {
+    return 0;
+}
+
+- (void) toplevelConfigureApplied {
+}
+
+- (void) commitToplevelStateChanges {
 }
 
 // A bitmap of 8 bits per component, little-endian 32-bit pixels with the alpha first (BGRA in
