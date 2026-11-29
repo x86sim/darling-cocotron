@@ -64,6 +64,11 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 // Private to the print operation: whether a page of its PrintCore session is open
 @interface NSPrintOperation (NSViewPrinting)
 - (BOOL) _printCorePageIsOpen;
+- (BOOL) _usesPrintCore;
+@end
+
+@interface NSPrintInfo (NSViewPrinting)
+- (NSRect) _printableArea;
 @end
 #import "NSViewLayoutInternal.h"
 #import <AppKit/NSTextInput.h>
@@ -300,7 +305,7 @@ typedef struct __VFlags {
         [coder encodeObject: _subviews forKey: @"NSSubviews"];
         [coder encodeObject: _window forKey: @"NSWindow"];
         [coder encodeObject: _superview forKey: @"NSSuperview"];
-        [coder encodeObject: NS_EXTRA(NSView, self)->_nextKeyView forKey: @"NSNextKeyView"];
+        [coder encodeObject: [self nextKeyView] forKey: @"NSNextKeyView"];
         [coder encodeObject: NS_EXTRA(NSView, self)->_shadow forKey: @"NSViewShadow"];
         [coder encodeObject: NS_EXTRA(NSView, self)->_compositingFilter
                      forKey: @"NSViewCompositeFilter"];
@@ -653,6 +658,10 @@ typedef struct __VFlags {
 
     // Do this first?
     [self _unbindAllBindings];
+
+    // Registers of the weak links must not outlive the storage
+    objc_storeWeak((id *) &NS_EXTRA(NSView, self)->_nextKeyView, nil);
+    objc_storeWeak((id *) &NS_EXTRA(NSView, self)->_previousKeyView, nil);
 
     _window = nil;
     [NS_EXTRA(NSView, self)->_menu release];
@@ -1366,7 +1375,7 @@ static void sendHiddenStateChange(NSView *view, BOOL hidden) {
 }
 
 - (NSView *) nextKeyView {
-    return NS_EXTRA(NSView, self)->_nextKeyView;
+    return objc_loadWeak((id *) &NS_EXTRA(NSView, self)->_nextKeyView);
 }
 
 - (NSView *) nextValidKeyView {
@@ -1384,7 +1393,7 @@ static void sendHiddenStateChange(NSView *view, BOOL hidden) {
 }
 
 - (NSView *) previousKeyView {
-    return NS_EXTRA(NSView, self)->_previousKeyView;
+    return objc_loadWeak((id *) &NS_EXTRA(NSView, self)->_previousKeyView);
 }
 
 - (NSView *) previousValidKeyView {
@@ -2107,17 +2116,20 @@ static int setWindowDepth;
     NS_EXTRA(NSView, self)->_tag = tag;
 }
 
+// The key view links are not retained, and a view can be released while other
+// views still link to it: they are zeroing weak references, so the link reads
+// nil once the view is gone.
 - (void) _setPreviousKeyView: (NSView *) previous {
-    NS_EXTRA(NSView, self)->_previousKeyView = previous;
+    objc_storeWeak((id *) &NS_EXTRA(NSView, self)->_previousKeyView, previous);
 }
 
 - (void) setNextKeyView: (NSView *) next {
     if (next)
         [next _setPreviousKeyView: self];
     else
-        [NS_EXTRA(NSView, self)->_nextKeyView _setPreviousKeyView: nil];
+        [[self nextKeyView] _setPreviousKeyView: nil];
 
-    NS_EXTRA(NSView, self)->_nextKeyView = next;
+    objc_storeWeak((id *) &NS_EXTRA(NSView, self)->_nextKeyView, next);
 }
 
 - (BOOL) acceptsFirstMouse: (NSEvent *) event {
@@ -3793,30 +3805,41 @@ display_subviews:
 - (void) beginPageInRect: (NSRect) rect atPlacement: (NSPoint) placement {
     CGContextRef graphicsPort = NSCurrentGraphicsPort();
     CGRect mediaBox = NSMakeRect(0, 0, rect.size.width, rect.size.height);
-    NSPrintInfo *printInfo = [[NSPrintOperation currentOperation] printInfo];
-    NSRect imageableRect = [printInfo imageablePageBounds];
+    NSPrintOperation *operation = [NSPrintOperation currentOperation];
+    CGFloat scale = [self _printScaleOfOperation: operation];
     CGAffineTransform transform = CGAffineTransformIdentity;
 
     [NSCurrentFocusStack() addObject: self];
 
     // A page of a PrintCore job is begun by the operation, in the session that owns the context; a second begin
     // would leave that page open
-    if (![[NSPrintOperation currentOperation] _printCorePageIsOpen])
+    if (![operation _printCorePageIsOpen])
         CGContextBeginPage(graphicsPort, &mediaBox);
     CGContextSaveGState(graphicsPort);
 
-    transform = CGAffineTransformIdentity;
+    // The rectangle of the view lands on the page at the placement (its lower left corner, or its upper left
+    // one for a flipped view), scaled by the scaling factor of the print info, and nothing outside it is drawn.
+    CGContextClipToRect(graphicsPort, CGRectMake(placement.x, placement.y, rect.size.width * scale,
+                                                 rect.size.height * scale));
     if ([self isFlipped]) {
-        transform = CGAffineTransformMake(1, 0, 0, -1, 0,
-                                          [printInfo paperSize].height);
+        transform = CGAffineTransformTranslate(transform, placement.x, placement.y + rect.size.height * scale);
+        transform = CGAffineTransformScale(transform, scale, -scale);
+    } else {
+        transform = CGAffineTransformTranslate(transform, placement.x, placement.y);
+        transform = CGAffineTransformScale(transform, scale, scale);
     }
-
-    transform = CGAffineTransformTranslate(transform, -rect.origin.x,
-                                           -rect.origin.y);
+    transform = CGAffineTransformTranslate(transform, -rect.origin.x, -rect.origin.y);
 
     CGContextConcatCTM(graphicsPort, transform);
 
     [self setUpGState];
+}
+
+// The scale the pages of a printing operation have; the PDF and EPS operations are made at the size of the view.
+- (CGFloat) _printScaleOfOperation: (NSPrintOperation *) operation {
+    CGFloat scale = [operation _usesPrintCore] ? [[operation printInfo] scalingFactor] : 1;
+
+    return scale > 0 ? scale : 1;
 }
 
 - (void) endPage {
@@ -3884,8 +3907,26 @@ display_subviews:
     return NO;
 }
 
+// The place of a page of the view on the paper: the upper left corner of the printable area (the page inside its
+// margins), or the middle of it in the direction the print info centers in. The rectangle is as large on the paper
+// as the scaling factor makes it. The operations that make PDF or EPS data have no paper: the rectangle is the page.
 - (NSPoint) locationOfPrintRect: (NSRect) rect {
-    return NSZeroPoint;
+    NSPrintOperation *operation = [NSPrintOperation currentOperation];
+
+    if (operation == nil || ![operation _usesPrintCore])
+        return NSZeroPoint;
+
+    NSPrintInfo *printInfo = [operation printInfo];
+    NSRect area = [printInfo _printableArea];
+    CGFloat scale = [self _printScaleOfOperation: operation];
+    CGFloat width = rect.size.width * scale;
+    CGFloat height = rect.size.height * scale;
+    NSPoint location;
+
+    location.x = [printInfo isHorizontallyCentered] ? NSMinX(area) + (NSWidth(area) - width) / 2 : NSMinX(area);
+    location.y = [printInfo isVerticallyCentered] ? NSMinY(area) + (NSHeight(area) - height) / 2
+                                                   : NSMaxY(area) - height;
+    return location;
 }
 
 - (NSRect) rectForPage: (NSInteger) page {

@@ -23,6 +23,7 @@
 #import "CGSWaylandPointer.h"
 #import "CGSWaylandCursor.h"
 #import "CGSWaylandTouch.h"
+#import "CGSWaylandForeignToplevels.h"
 #import "CGSWaylandInputMethod.h"
 #import "CGSWaylandTablet.h"
 #import "CGSWaylandKeymap.h"
@@ -136,6 +137,16 @@ static int CGSWaylandDispatch(const void *kind, void *proxy, uint32_t opcode,
             case CGSWaylandObjectBuffer:
                 [(CGSWindowWayland *) object bufferReleased: (struct wl_proxy *) proxy opcode: opcode];
                 break;
+            case CGSWaylandObjectPresentBuffer:
+                [(CGSWindowWayland *) object presentBufferEvent: opcode proxy: (struct wl_proxy *) proxy];
+                break;
+            case CGSWaylandObjectFrameCallback:
+                [(CGSWindowWayland *) object frameCallbackDone: (struct wl_proxy *) proxy];
+                break;
+            case CGSWaylandObjectFractionalScale:
+                if (opcode == WP_FRACTIONAL_EV_PREFERRED)
+                    [(CGSWindowWayland *) object preferredScaleChanged: args[0].u];
+                break;
             case CGSWaylandObjectOutput:
             case CGSWaylandObjectLogicalOutput:
                 [((CGSWaylandOutput *) object)->_connection handleEvent: opcode
@@ -206,6 +217,13 @@ static int CGSWaylandDispatch(const void *kind, void *proxy, uint32_t opcode,
                 break;
             case CGSWaylandObjectDragSource:
                 [(CGSWaylandDrag *) object sourceEvent: opcode proxy: (struct wl_proxy *) proxy arguments: args];
+                break;
+            case CGSWaylandObjectForeignToplevelManager:
+            case CGSWaylandObjectForeignToplevelHandle:
+                [(CGSWaylandForeignToplevels *) object handleEvent: opcode
+                                                              kind: objectKind
+                                                             proxy: (struct wl_proxy *) proxy
+                                                         arguments: args];
                 break;
             case CGSWaylandObjectDataDevice:
             case CGSWaylandObjectDataOffer:
@@ -309,6 +327,7 @@ static const CGEventFlags kHotKeyModifierMask =
         _keyboardDecoder = [[CGSWaylandKeyboard alloc] initWithConnection: self keymap: _keymap];
     _pointerDecoder = [[CGSWaylandPointer alloc] initWithConnection: self];
     _touchDecoder = [[CGSWaylandTouch alloc] initWithConnection: self];
+    _foreignToplevels = [[CGSWaylandForeignToplevels alloc] initWithConnection: self];
     _tabletDecoder = [[CGSWaylandTablet alloc] initWithConnection: self];
     _inputMethodDecoder = [[CGSWaylandInputMethod alloc] initWithConnection: self];
 
@@ -456,6 +475,8 @@ static const CGEventFlags kHotKeyModifierMask =
     [_pointerDecoder release];
     [(CGSWaylandTouch *) _touchDecoder stop];
     [_touchDecoder release];
+    [(CGSWaylandForeignToplevels *) _foreignToplevels stop];
+    [_foreignToplevels release];
     [(CGSWaylandTablet *) _tabletDecoder stop];
     [_tabletDecoder release];
     [(CGSWaylandInputMethod *) _inputMethodDecoder stop];
@@ -981,6 +1002,12 @@ static const CFTimeInterval kInputSerialGrace = 1.0;
                                        version: MIN(version, (uint32_t) wp_cursor_shape_manager_v1_interface.version)
                                           kind: CGSWaylandObjectNone object: nil];
         [(CGSWaylandPointer *) _pointerDecoder cursorGlobalsChanged];
+    } else if (strcmp(interface, "zwlr_foreign_toplevel_manager_v1") == 0 && _foreignToplevelManager == NULL) {
+        _foreignToplevelManagerName = name;
+        _foreignToplevelManager = [self bindGlobal: name interface: &zwlr_foreign_toplevel_manager_v1_interface
+                                           version: 1 kind: CGSWaylandObjectForeignToplevelManager
+                                            object: _foreignToplevels];
+        [(CGSWaylandForeignToplevels *) _foreignToplevels setManager: _foreignToplevelManager];
     } else if (strcmp(interface, "xdg_activation_v1") == 0 && _activation == NULL) {
         _activationName = name;
         _activation = [self bindGlobal: name interface: &xdg_activation_v1_interface
@@ -1002,6 +1029,10 @@ static const CFTimeInterval kInputSerialGrace = 1.0;
         _fractionalScaleManager = [self bindGlobal: name interface: &wp_fractional_scale_manager_v1_interface
                                            version: 1 kind: CGSWaylandObjectNone object: nil];
         [(CGSWaylandPointer *) _pointerDecoder cursorGlobalsChanged];
+    } else if (strcmp(interface, "wp_viewporter") == 0 && _viewporter == NULL) {
+        _viewporterName = name;
+        _viewporter = [self bindGlobal: name interface: &wp_viewporter_interface
+                               version: 1 kind: CGSWaylandObjectNone object: nil];
     } else if (strcmp(interface, "zwp_pointer_gestures_v1") == 0 && _pointerGestures == NULL) {
         // Version 2 adds release, version 3 the hold gesture.
         _pointerGesturesName = name;
@@ -1141,6 +1172,14 @@ static const CFTimeInterval kInputSerialGrace = 1.0;
         [(CGSWaylandPointer *) _pointerDecoder pointerLockGlobalsChanged];
         return;
     }
+    if (_foreignToplevelManager != NULL && name == _foreignToplevelManagerName) {
+        [(CGSWaylandForeignToplevels *) _foreignToplevels stop];
+        WaylandMarshal(_foreignToplevelManager, WP_FOREIGN_TOPLEVEL_MANAGER_STOP, NULL, 0, NULL);
+        [self flush];
+        _foreignToplevelManager = NULL;
+        _foreignToplevelManagerName = 0;
+        return;
+    }
     if (_activation != NULL && name == _activationName) {
         [self cancelActivationRequest];
         WaylandMarshal(_activation, WP_ACTIVATION_DESTROY, NULL, WL_MARSHAL_FLAG_DESTROY, NULL);
@@ -1175,6 +1214,13 @@ static const CFTimeInterval kInputSerialGrace = 1.0;
         _fractionalScaleManagerName = 0;
         [(CGSWaylandPointer *) _pointerDecoder cursorGlobalsChanged];
         WaylandMarshal(manager, WP_FRACTIONAL_MANAGER_DESTROY, NULL, WL_MARSHAL_FLAG_DESTROY, NULL);
+        return;
+    }
+    if (_viewporter != NULL && name == _viewporterName) {
+        struct wl_proxy *viewporter = _viewporter;
+        _viewporter = NULL;
+        _viewporterName = 0;
+        WaylandMarshal(viewporter, WP_VIEWPORTER_DESTROY, NULL, WL_MARSHAL_FLAG_DESTROY, NULL);
         return;
     }
     if (_pointerGestures != NULL && name == _pointerGesturesName) {
@@ -1374,6 +1420,28 @@ static const CFTimeInterval kInputSerialGrace = 1.0;
     }
 }
 
+- (void) foreignToplevelActivated {
+    [self performAfterDispatch: ^{
+        // The focus is on a toplevel that is not this process' own when the process has the keyboard focus nowhere and
+        // none of its toplevels is shown; one that is shown would have been given the focus with this event, and the
+        // keyboard leave that ends its focus tells the same otherwise.
+        if (_CGSNativeConnectionKeyboardFocus() != NULL)
+            return;
+        @synchronized (_windows) {
+            for (NSNumber *key in _windows) {
+                CGSWindow *window = [_windows objectForKey: key];
+                if ([window isKindOfClass: [CGSWindowWayland class]] && [(CGSWindowWayland *) window isShown] &&
+                    [(CGSWindowWayland *) window role] == CGSWaylandRoleToplevel)
+                    return;
+            }
+        }
+        _CGSNativeFocusReport(NO);
+        id observer = [CGSConnection nativeObserver];
+        if ([observer respondsToSelector: @selector(nativeConnectionFocusMovedToAnotherClient)])
+            [observer nativeConnectionFocusMovedToAnotherClient];
+    }];
+}
+
 - (void) handleEvent: (uint32_t) opcode
                 kind: (CGSWaylandObjectKind) kind
               object: (id) object
@@ -1484,6 +1552,10 @@ static const CFTimeInterval kInputSerialGrace = 1.0;
 
 - (void) inputMethodWindowChanged: (CGSWindow *) window {
     [(CGSWaylandInputMethod *) _inputMethodDecoder windowChanged: window];
+}
+
+- (void) surfaceUnmapped: (struct wl_proxy *) surface {
+    [(CGSWaylandKeyboard *) _keyboardDecoder surfaceUnmapped: surface];
 }
 
 - (void) inputMethodWindowUnmapped: (CGSWindow *) window {
@@ -1667,6 +1739,10 @@ static BOOL ProcessHoldsDisplaySleepAssertion(void) {
     return _fractionalScaleManager;
 }
 
+- (struct wl_proxy *) viewporter {
+    return _viewporter;
+}
+
 - (uint32_t) maximumOutputScale120 {
     uint32_t scale = 1;
     @synchronized (self) {
@@ -1792,6 +1868,19 @@ static BOOL ProcessHoldsDisplaySleepAssertion(void) {
         }
     }
     return found;
+}
+
+- (struct wl_proxy *) outputProxyForDisplayRect: (CGRect) rect {
+    // A display's ID is its place among the outputs with a mode (see -buildScreens).
+    NSArray *outputs = [self _outputsWithModes];
+    NSArray<CGSScreen *> *screens = [self buildScreens];
+    CGPoint center = CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect));
+
+    for (NSUInteger i = 0; i < [screens count] && i < [outputs count]; i++) {
+        if (CGRectContainsPoint([[screens objectAtIndex: i] bounds], center))
+            return ((CGSWaylandOutput *) [outputs objectAtIndex: i])->_proxy;
+    }
+    return NULL;
 }
 
 - (BOOL) isDisplayOverlayNativeWindow: (void *) nativeWindow {

@@ -164,6 +164,11 @@ void _NSMenuCancelTracking(NSMenu *menu) {
     return [NSArray arrayWithArray: [self visibleItemArray]];
 }
 
+// The menu is drawn in its own appearance, else the nearest one up its supermenus, else the application's.
+- (NSAppearance *) effectiveAppearance {
+    return _NSMenuDrawingAppearance([self menu]);
+}
+
 // The items shown: not hidden, and of an item and its alternates only the one
 // for the modifier keys held now.
 - (NSArray *) visibleItemArray {
@@ -771,7 +776,10 @@ const NSTimeInterval kMouseMovementThreshold = .001f;
         // the app deactivation - it *has* to be passed through the event
         // system, unfortunately
         if ([event type] == NSAppKitDefined) {
-            if ([event subtype] == NSApplicationDeactivated) {
+            // An event from before the focus last arrived in a window of the application is a leftover of
+            // an earlier resign, not the end of this tracking.
+            if ([event subtype] == NSApplicationDeactivated &&
+                [event timestamp] >= [NSApp _lastActivationTime]) {
                 MENUDEBUG(@"NSApplicationDeactivated");
                 cancelled = YES;
             }

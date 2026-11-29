@@ -95,7 +95,7 @@ static NSDictionary *sScrollerButtonAttributes = nil;
 #define TITLE_BOTTOM_MARGIN 0
 #define BRANCH_ARROW_LEFT_MARGIN 2
 // Space between the arrow and the right edge of the menu.
-#define BRANCH_ARROW_RIGHT_MARGIN 14
+#define BRANCH_ARROW_RIGHT_MARGIN 13
 
 - (NSInterfacePartAttributedString *) branchArrow {
     static NSInterfacePartAttributedString *sBranchArrow = nil;
@@ -106,8 +106,48 @@ static NSDictionary *sScrollerButtonAttributes = nil;
     return sBranchArrow;
 }
 
+// The measurements below are those of a macOS 10.14.4 menu in the light appearance, taken from window images of
+// pop-up menus and from -[NSMenu size] (black-box, tier 2). Test: appkit-menu-look.m. All sizes are in points.
+//   row 19 high, 4 above the first row and 4 below the last; a separator is 12 high with its line in the middle;
+//   the title starts 21 from the left edge (the state mark sits in that gutter, 6 from the edge); the key
+//   equivalent ends 9 from the right edge; the submenu arrow is 8x10 and ends 13 from the right edge.
 - (NSSize) menuItemSeparatorSize {
-    return NSMakeSize(0, 9);
+    return NSMakeSize(0, 12);
+}
+
+- (CGFloat) menuItemRowHeight {
+    return 19;
+}
+
+- (CGFloat) menuWindowCornerRadius {
+    return 5;
+}
+
+// Space added to the right of the widest title when no item has a key equivalent or submenu.
+- (CGFloat) menuItemTrailingMargin {
+    return 20;
+}
+
+// Space between the widest title of an item with a key equivalent and the key equivalents, and the margin right of them.
+- (CGFloat) menuItemKeyEquivalentGap {
+    return 23;
+}
+
+- (CGFloat) menuItemKeyEquivalentRightMargin {
+    return 9;
+}
+
+- (CGFloat) menuItemIndentationWidth {
+    return 12;
+}
+
+- (CGFloat) menuItemImageTitleGap {
+    return 3;
+}
+
+// The submenu arrow's column: the arrow and its margins, as measured from -[NSMenu size].
+- (CGFloat) menuItemSubmenuColumnWidth {
+    return 39;
 }
 
 - (Margins) menuItemBranchArrowMargins {
@@ -120,12 +160,11 @@ static NSDictionary *sScrollerButtonAttributes = nil;
 }
 
 - (NSSize) menuItemBranchArrowSize {
-    return NSMakeSize(5, 9);
+    return NSMakeSize(8, 10);
 }
 
 - (NSSize) menuItemCheckMarkSize {
-    // The state mark is an image (a template, drawn in the text colour), 16 points square.
-    return NSMakeSize(16, 16);
+    return NSMakeSize(11, 11);
 }
 
 - (Margins) menuItemGutterMargins {
@@ -143,7 +182,8 @@ static NSDictionary *sScrollerButtonAttributes = nil;
     NSSize result = NSZeroSize;
     Margins margins = [self menuItemGutterMargins];
 
-    result = [self menuItemCheckMarkSize];
+    // The state mark column; the title starts at its right edge.
+    result = NSMakeSize(21, [self menuItemRowHeight]);
 
     result.height += (margins.top + margins.bottom);
     result.width += (margins.left + margins.right);
@@ -204,10 +244,17 @@ static NSDictionary *sScrollerButtonAttributes = nil;
 }
 
 - (void) drawMenuSeparatorInRect: (NSRect) rect {
-    // A single hairline in the separator colour, centred in the row.
-    CGFloat y = rect.origin.y + floor((rect.size.height - 1) / 2);
+    // A one point line in the middle of the row. It lies on a pixel boundary at the 1x scale and so covers two
+    // rows of pixels at half strength, which is what the original shows (a pair of equal pixel rows).
+    // The colour is that of a black line at 13.8% opacity; under DarkAqua that of a white line at 35% (two pixel rows
+    // of grey 90 over the dark menu background 55, measured on macOS 10.14.4, black-box, tier 2).
+    // Test: appkit-menu-dark.m
+    CGFloat y = rect.origin.y + [self menuItemSeparatorSize].height / 2 - 0.5;
 
-    [[NSColor separatorColor] setFill];
+    if (NSAquaDrawsDark())
+        [[NSColor colorWithSRGBRed: 1 green: 1 blue: 1 alpha: 0.35f] setFill];
+    else
+        [[NSColor colorWithSRGBRed: 0 green: 0 blue: 0 alpha: 0.138f] setFill];
     NSRectFillUsingOperation(NSMakeRect(rect.origin.x, y, rect.size.width, 1), NSCompositeSourceOver);
 }
 
@@ -313,6 +360,13 @@ static NSDictionary *sScrollerButtonAttributes = nil;
     else
         color = [NSColor disabledControlTextColor];
 
+    BOOL isCheck = (image == [NSImage imageNamed: @"NSMenuCheckmark"]);
+    BOOL isDash = (image == [NSImage imageNamed: @"NSMenuMixedState"]);
+    if (isCheck || isDash) {
+        [self drawMenuStateGlyphIsCheck: isCheck inRect: rect color: color];
+        return;
+    }
+
     NSSize size = [image size];
     NSRect imageRect = NSMakeRect(NSMidX(rect) - size.width / 2, NSMidY(rect) - size.height / 2, size.width,
                                   size.height);
@@ -347,6 +401,55 @@ static NSDictionary *sScrollerButtonAttributes = nil;
     CGContextRestoreGState(context);
 }
 
+// The default on and mixed state marks are drawn with paths, in the text colour: a tick 11 points wide and tall,
+// 6 points from the left edge of the row and starting 3 points below its top, and a dash 10 wide and 2 high
+// vertically centred. The rectangle is the state column of the row (menuItemGutterSize).
+- (void) drawMenuStateGlyphIsCheck: (BOOL) isCheck inRect: (NSRect) rect color: (NSColor *) color {
+    CGContextRef context = [[NSGraphicsContext currentContext] graphicsPort];
+    BOOL flipped = [[NSGraphicsContext currentContext] isFlipped];
+    CGFloat top = flipped ? NSMinY(rect) + 3 : NSMaxY(rect) - 3;
+    CGFloat down = flipped ? 1 : -1;
+    CGFloat left = NSMinX(rect) + 6;
+
+    CGContextSaveGState(context);
+    [color set];
+    if (isCheck) {
+        CGContextSetLineWidth(context, 1.7);
+        CGContextSetLineCap(context, kCGLineCapRound);
+        CGContextSetLineJoin(context, kCGLineJoinRound);
+        CGContextBeginPath(context);
+        CGContextMoveToPoint(context, left + 0.8, top + down * 6.6);
+        CGContextAddLineToPoint(context, left + 3.8, top + down * 10.0);
+        CGContextAddLineToPoint(context, left + 10.2, top + down * 0.9);
+        CGContextStrokePath(context);
+    } else {
+        CGFloat y = flipped ? top + 5.5 : top - 5.5 - 2;
+        CGContextFillRect(context, CGRectMake(left, y, 10, 2));
+    }
+    CGContextRestoreGState(context);
+}
+
+// The scroll arrow of a menu taller than the screen shows: a triangle 10 wide and 7 high in the middle of
+// a zone of the row's height, over a background that hides the rows running under it (measured on macOS 10.14.4
+// from a window image of a menu of 120 items, black-box, tier 2).
+- (void) drawMenuScrollArrowUp: (BOOL) up inRect: (NSRect) zone {
+    CGContextRef context = [[NSGraphicsContext currentContext] graphicsPort];
+    BOOL flipped = [[NSGraphicsContext currentContext] isFlipped];
+    CGFloat midX = NSMidX(zone), midY = NSMidY(zone);
+    // up in screen terms; the y axis points down in a flipped view
+    CGFloat dir = (up == flipped) ? -1 : 1;
+
+    [[NSColor menuBackgroundColor] setFill];
+    NSRectFill(zone);
+    [[NSColor menuItemTextColor] setFill];
+    CGContextBeginPath(context);
+    CGContextMoveToPoint(context, midX - 5, midY - dir * 3.5);
+    CGContextAddLineToPoint(context, midX + 5, midY - dir * 3.5);
+    CGContextAddLineToPoint(context, midX, midY + dir * 3.5);
+    CGContextClosePath(context);
+    CGContextFillPath(context);
+}
+
 - (void) drawMenuBranchArrowInRect: (NSRect) rect
                            enabled: (BOOL) enabled
                           selected: (BOOL) selected
@@ -375,18 +478,47 @@ static NSDictionary *sScrollerButtonAttributes = nil;
     CGContextFillPath(context);
 }
 
+// Adds the rounded outline of a menu window of the given bounds to the path of a context.
+static void addMenuWindowShape(CGContextRef context, NSRect bounds, CGFloat r) {
+    CGContextMoveToPoint(context, NSMinX(bounds) + r, NSMinY(bounds));
+    CGContextAddArcToPoint(context, NSMaxX(bounds), NSMinY(bounds), NSMaxX(bounds), NSMaxY(bounds), r);
+    CGContextAddArcToPoint(context, NSMaxX(bounds), NSMaxY(bounds), NSMinX(bounds), NSMaxY(bounds), r);
+    CGContextAddArcToPoint(context, NSMinX(bounds), NSMaxY(bounds), NSMinX(bounds), NSMinY(bounds), r);
+    CGContextAddArcToPoint(context, NSMinX(bounds), NSMinY(bounds), NSMaxX(bounds), NSMinY(bounds), r);
+    CGContextClosePath(context);
+}
+
+// Limits what is drawn to the menu window's outline: corners 5 points in radius, outside of which the window is
+// transparent. Must be bracketed by a saved graphics state.
+- (void) clipToMenuWindowShape {
+    CGContextRef context = [[NSGraphicsContext currentContext] graphicsPort];
+
+    CGContextBeginPath(context);
+    addMenuWindowShape(context, [_view bounds], [self menuWindowCornerRadius]);
+    CGContextClip(context);
+}
+
+// QUIRK: the highlight of the selected row is (0, 86, 217) in sRGB, darker than the sRGB value
+// +[NSColor selectedMenuItemColor] returns on macOS 10.14.4 (0.259, 0.467, 0.957). Not documented. Evidence:
+// window images of pop-up menus on 10.14.4 (tier 2, black-box) whose pixel values were read back in sRGB.
+// Test: appkit-menu-look.m (test_quirk_menu_highlight_pixel).
 - (void) drawMenuSelectionInRect: (NSRect) rect enabled: (BOOL) enabled {
     if (enabled) {
-        [[NSColor selectedMenuItemColor] setFill];
+        [[NSColor colorWithSRGBRed: 0.0f green: 86.0f / 255 blue: 217.0f / 255 alpha: 1.0f] setFill];
         NSRectFill(rect);
     }
 }
 
+// The menu window's background: the light material (an opaque grey) in a rounded outline, with no frame line;
+// the edge is the window's shadow.
 - (void) drawMenuWindowBackgroundInRect: (NSRect) rect {
+    CGContextRef context = [[NSGraphicsContext currentContext] graphicsPort];
+
+    CGContextSaveGState(context);
+    [self clipToMenuWindowShape];
     [[NSColor menuBackgroundColor] setFill];
     NSRectFill(rect);
-    [[NSColor windowFrameColor] set];
-    NSFrameRect(rect);
+    CGContextRestoreGState(context);
 }
 
 - (void) drawMenuBarItemBorderInRect: (NSRect) rect
@@ -394,7 +526,7 @@ static NSDictionary *sScrollerButtonAttributes = nil;
                             selected: (BOOL) selected
 {
     if (selected || hovering) {
-        [[NSColor selectedMenuItemColor] setFill];
+        [[NSColor colorWithSRGBRed: 0.0f green: 86.0f / 255 blue: 217.0f / 255 alpha: 1.0f] setFill];
         NSRectFill(rect);
     }
 }
@@ -1257,9 +1389,14 @@ static NSBezierPath *NSAquaRoundedPath(NSRect rect, CGFloat radius) {
 - (void) drawTabViewBoxInRect: (NSRect) rect {
     NSBezierPath *path = NSAquaRoundedPath(NSInsetRect(rect, 0.5, 0.5), NSAquaTabCornerRadius);
 
-    [[NSColor colorWithCalibratedWhite: 0 alpha: 0.04] setFill];
+    // QUIRK: under DarkAqua the box is a white fill at 3% with a white outline at about 15% (the light look
+    // with white in place of black). Not documented. Evidence: black-box renders of NSTabView on macOS 10.14.4
+    // at 3x (tier 2). Test: appkit-dark-segmented-tabs.m
+    BOOL dark = NSAquaDrawsDark();
+
+    [[NSColor colorWithCalibratedWhite: dark ? 1 : 0 alpha: dark ? 0.03 : 0.04] setFill];
     [path fill];
-    [[NSColor colorWithCalibratedWhite: 0 alpha: 0.07] setStroke];
+    [[NSColor colorWithCalibratedWhite: dark ? 1 : 0 alpha: dark ? 0.12 : 0.07] setStroke];
     [path setLineWidth: 1];
     [path stroke];
 }
@@ -1267,6 +1404,29 @@ static NSBezierPath *NSAquaRoundedPath(NSRect rect, CGFloat radius) {
 - (void) drawTabStripInRect: (NSRect) rect {
     BOOL flipped = [[NSGraphicsContext currentContext] isFlipped];
 
+    if (NSAquaDrawsDark()) {
+        // QUIRK: under DarkAqua the strip is translucent white (25%) over the window colour with a lighter line
+        // along its top edge, and its shadow is only the part outside it. Not documented. Evidence: black-box
+        // renders of NSTabView and NSSegmentedControl on macOS 10.14.4 at 3x (tier 2).
+        // Test: appkit-dark-segmented-tabs.m
+        NSBezierPath *shape = NSAquaRoundedPath(NSInsetRect(rect, 0.5, 0.5), NSAquaTabCornerRadius - 0.5);
+        NSBezierPath *shadow = NSAquaRoundedPath(NSOffsetRect(rect, 0, flipped ? 0.5 : -0.5), NSAquaTabCornerRadius);
+        CGContextRef ctx = [[NSGraphicsContext currentContext] graphicsPort];
+
+        [shadow appendBezierPath: shape];
+        [shadow setWindingRule: NSEvenOddWindingRule];
+        [[NSColor colorWithCalibratedWhite: 0 alpha: 0.14] setFill];
+        [shadow fill];
+        [[NSColor colorWithCalibratedWhite: 1 alpha: 0.25] setFill];
+        [shape fill];
+        CGContextSaveGState(ctx);
+        [shape addClip];
+        [[NSColor colorWithCalibratedWhite: 1 alpha: 0.1] setFill];
+        NSRectFillUsingOperation(NSMakeRect(NSMinX(rect), flipped ? NSMinY(rect) : NSMaxY(rect) - 1, NSWidth(rect), 1),
+                                 NSCompositeSourceOver);
+        CGContextRestoreGState(ctx);
+        return;
+    }
     [[NSColor colorWithCalibratedWhite: 0 alpha: 0.14] setFill];
     [NSAquaRoundedPath(NSOffsetRect(rect, 0, flipped ? 0.5 : -0.5), NSAquaTabCornerRadius) fill];
     [[NSColor whiteColor] setFill];
@@ -1283,6 +1443,19 @@ static NSBezierPath *NSAquaRoundedPath(NSRect rect, CGFloat radius) {
     CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
     CGFloat blue[8] = {110 / 255.0, 163 / 255.0, 250 / 255.0, 1, 13 / 255.0, 97 / 255.0, 1, 1};
     CGFloat gray[8] = {0.93, 0.93, 0.93, 1, 0.87, 0.87, 0.87, 1};
+
+    if (NSAquaDrawsDark()) {
+        // QUIRK: under DarkAqua the selected tab is a deeper blue gradient in an active window (the blue of the dark
+        // default button) and translucent white (33% over the strip) in an inactive one. Not documented. Evidence:
+        // black-box renders of NSTabView and NSSegmentedControl on macOS 10.14.4 at 3x (tier 2): the inactive
+        // look; the active blue is that of the dark push button (tier 2 for the button, inference for the tab).
+        // Test: appkit-dark-segmented-tabs.m
+        CGFloat darkBlue[8] = {26 / 255.0, 98 / 255.0, 231 / 255.0, 1, 23 / 255.0, 89 / 255.0, 206 / 255.0, 1};
+        CGFloat darkGray[8] = {1, 1, 1, 0.33, 1, 1, 1, 0.33};
+
+        memcpy(blue, darkBlue, sizeof(blue));
+        memcpy(gray, darkGray, sizeof(gray));
+    }
     CGGradientRef gradient = CGGradientCreateWithColorComponents(space, active ? blue : gray, NULL, 2);
     NSRect inner = NSInsetRect(stripRect, 0.5, 0.5);
 
@@ -1298,6 +1471,13 @@ static NSBezierPath *NSAquaRoundedPath(NSRect rect, CGFloat radius) {
 }
 
 - (void) drawTabDividerInRect: (NSRect) rect {
+    if (NSAquaDrawsDark()) {
+        // QUIRK: under DarkAqua the divider is black at 16% over the strip. Not documented. Evidence: black-box
+        // renders on macOS 10.14.4 at 3x (tier 2). Test: appkit-dark-segmented-tabs.m
+        [[NSColor colorWithCalibratedWhite: 0 alpha: 0.16] setFill];
+        NSRectFillUsingOperation(rect, NSCompositeSourceOver);
+        return;
+    }
     [[NSColor colorWithCalibratedWhite: 0.898 alpha: 1] setFill];
     NSRectFill(rect);
 }
@@ -1749,9 +1929,14 @@ static void NSAquaDrawToggle(NSRect rect, BOOL radio, NSInteger state, BOOL high
 - (void) drawAquaBoxInRect: (NSRect) rect {
     NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect: NSInsetRect(rect, 0.5, 0.5) xRadius: 4 yRadius: 4];
 
-    [[NSColor colorWithCalibratedWhite: 0 alpha: 0.04] setFill];
+    // QUIRK: under DarkAqua the box is a white fill at 3% with a white outline at about 15% (the light look
+    // with white in place of black). Not documented. Evidence: black-box renders of NSTabView on macOS 10.14.4
+    // at 3x (tier 2). Test: appkit-dark-segmented-tabs.m
+    BOOL dark = NSAquaDrawsDark();
+
+    [[NSColor colorWithCalibratedWhite: dark ? 1 : 0 alpha: dark ? 0.03 : 0.04] setFill];
     [path fill];
-    [[NSColor colorWithCalibratedWhite: 0 alpha: 0.07] setStroke];
+    [[NSColor colorWithCalibratedWhite: dark ? 1 : 0 alpha: dark ? 0.12 : 0.07] setStroke];
     [path setLineWidth: 1];
     [path stroke];
 }

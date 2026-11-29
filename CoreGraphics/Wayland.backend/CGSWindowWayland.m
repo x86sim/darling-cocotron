@@ -127,6 +127,14 @@ static uint64_t sOrderCounter;
     [_waylandConnection inputMethodWindowChanged: self];
 }
 
+// A window that is destroyed while it is shown is taken off the screen first: the buffer it presented stays
+// with the compositor until the surface unmaps, and the window waits for that buffer's release.
+- (void) invalidate {
+    if (_shown && _role != CGSWaylandRoleNone)
+        [self orderWindow: kCGSOrderOut relativeTo: nil];
+    [super invalidate];
+}
+
 - (void) dealloc {
     [_waylandConnection inputMethodWindowDestroyed: [self windowId]];
     // The surface's wl_egl_window references our wl_surface, so it has to go
@@ -145,6 +153,7 @@ static uint64_t sOrderCounter;
     _colorSurface = NULL;
     _representationSurface = NULL;
     [self destroyRole];
+    [self presentTeardown];
     destroyProxy(&_alphaModifier, WP_ALPHA_MODIFIER_SURFACE_DESTROY);
     [[_waylandConnection renderManager] destroySurface: _surface];
     if (_surface != NULL)
@@ -381,6 +390,7 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
 }
 
 - (void) destroyRole {
+    [self presentSurfaceHidden];
     destroyProxy(&_uiAppMenu, WP_APPMENU_RELEASE);
     destroyProxy(&_decoration, WP_TOPLEVEL_DECORATION_DESTROY);
     destroyProxy(&_plasmaSurface, WP_PLASMA_SURFACE_DESTROY);
@@ -787,6 +797,13 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
     [self applyUIDecoration];
 }
 
+- (BOOL) toplevelAwaitsDecorationAnswer {
+    if (_decoration == NULL || _uiDecorationRequest == 0 || _uiDecorationRequest == 3)
+        return NO;
+    // The request is for the client side when it is 2; the answer is the mode of the last decoration configure.
+    return !_uiDecorationReported || (_uiDecorationRequest == 2) != _uiClientDecorated;
+}
+
 - (CGError) setToplevelTitlebarKind: (CGSToplevelTitlebarKind) kind {
     if (!_ui)
         return kCGErrorNotImplemented;
@@ -934,6 +951,7 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
     if (_role != CGSWaylandRoleNone)
         return kCGErrorFailure;
     destroyProxy(&_alphaModifier, WP_ALPHA_MODIFIER_SURFACE_DESTROY);
+    [self presentTeardown];
     if (_surface != NULL)
         WaylandMarshal(_surface, WP_SURFACE_DESTROY, NULL, WL_MARSHAL_FLAG_DESTROY,
                        (union wl_argument[1]) {{.o = NULL}});
@@ -1132,6 +1150,7 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
         return kCGErrorFailure;
     }
     _shown = YES;
+    [self presentSurfaceShown];
     CGSToplevelEvent event = {.kind = kCGSToplevelEventWillShow, .rect = CGRectNull};
     [self postToplevelEvent: &event];
     // The initial commit has no buffer: content follows the first configure.
@@ -1146,6 +1165,7 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
 // its place.
 - (CGError) hideToplevel {
     [_waylandConnection inputMethodWindowUnmapped: self];
+    [_waylandConnection surfaceUnmapped: _surface];
     _shown = NO;
     _uiConfigured = NO;
     if (_role == CGSWaylandRoleNone)
@@ -1180,6 +1200,7 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
         if (opcode == WP_XDG_SURFACE_EV_CONFIGURE) {
             union wl_argument ack[1] = {{.u = args[0].u}};
             WaylandMarshal(_xdgSurface, WP_XDG_SURFACE_ACK_CONFIGURE, NULL, 0, ack);
+            _uiConfigureSerial = args[0].u;
             [self postConfigured];
         }
         break;
@@ -1205,6 +1226,7 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
             _uiPending.height = args[1].i;
             struct wl_array *states = args[2].a;
             _uiPending.activated = _uiPending.maximized = _uiPending.fullscreen = _uiPending.suspended = false;
+            _uiPending.tiled = _uiPending.resizing = false;
             const uint32_t *state;
             if (states != NULL)
                 wl_array_for_each(state, states) {
@@ -1213,6 +1235,11 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
                     case WP_TOPLEVEL_STATE_MAXIMIZED: _uiPending.maximized = true; break;
                     case WP_TOPLEVEL_STATE_FULLSCREEN: _uiPending.fullscreen = true; break;
                     case WP_TOPLEVEL_STATE_SUSPENDED: _uiPending.suspended = true; break;
+                    case WP_TOPLEVEL_STATE_RESIZING: _uiPending.resizing = true; break;
+                    case WP_TOPLEVEL_STATE_TILED_LEFT:
+                    case WP_TOPLEVEL_STATE_TILED_RIGHT:
+                    case WP_TOPLEVEL_STATE_TILED_TOP:
+                    case WP_TOPLEVEL_STATE_TILED_BOTTOM: _uiPending.tiled = true; break;
                     }
                 }
         } else if (opcode == WP_TOPLEVEL_EV_CLOSE) {
@@ -1233,6 +1260,7 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
     case CGSWaylandObjectDecoration:
         if (opcode == WP_TOPLEVEL_DECORATION_EV_CONFIGURE) {
             _uiDecorationReported = YES;
+            _uiSawDecorationConfigure = YES;
             _uiClientDecorated = args[0].u != WP_TOPLEVEL_DECORATION_MODE_SERVER_SIDE;
         }
         break;
@@ -1261,7 +1289,24 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
     event.configure.decorationReported = _uiDecorationReported;
     event.configure.clientDecorated = _uiClientDecorated;
     BOOL first = !_uiConfigured;
+    // The configure that completes a decoration answer is the compositor's handling of a request of ours (not the
+    // first configure, which maps the window), and so is the one that follows it with the next serial and the same
+    // size: a compositor that draws the title bar takes it out of the old frame and sends the result twice.
+    BOOL answers = !first && (_uiSawDecorationConfigure ||
+                              (_uiAnswerSerial != 0 && _uiConfigureSerial == _uiAnswerSerial + 1 &&
+                               _uiPending.width == _uiAnswerWidth && _uiPending.height == _uiAnswerHeight));
+    event.configure.answersDecorationRequest = answers;
+    if (answers) {
+        _uiAnswerSerial = _uiConfigureSerial;
+        _uiAnswerWidth = _uiPending.width;
+        _uiAnswerHeight = _uiPending.height;
+    } else {
+        _uiAnswerSerial = 0;
+    }
+    _uiSawDecorationConfigure = NO;
     _uiConfigured = YES;
+    // The UI layer applies what the configure says before the backing is shown again (see -toplevelConfigureApplied).
+    _uiConfigureUnapplied = YES;
     [self postToplevelEvent: &event];
     [self applyConfiguredState];
     // What the window drew while it waited for the configure is shown now.
@@ -1330,6 +1375,7 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
         _uiFullscreenSettling = NO;
         ++_uiSettleToken;
         [self postStateEvent: kCGSToplevelEventFullscreenSettled state: fullscreen];
+        [self presentBackingIfPossible];
     }
 }
 
@@ -1454,6 +1500,7 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
             return;
         self->_uiFullscreenSettling = NO;
         [self postStateEvent: kCGSToplevelEventFullscreenSettled state: self->_uiFullscreen];
+        [self presentBackingIfPossible];
     });
 }
 
@@ -1583,6 +1630,7 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
     switch (place) {
     case kCGSOrderOut: {
         [_waylandConnection inputMethodWindowUnmapped: self];
+        [_waylandConnection surfaceUnmapped: _surface];
         _shown = NO;
         // The pointer lock held for an overlay that goes away is made on a window again.
         if (_displayOverlay)
@@ -1703,8 +1751,14 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
     // but they name no window of the application (a captured display's do not either).
     _displayOverlay = YES;
 
-    // Let the compositor pick the output; the window covers it.
-    union wl_argument fullscreenArgs[1] = {{.o = NULL}};
+    // A toplevel is mapped by the first buffer committed to its own surface, and the overlay's GL surfaces are
+    // subsurfaces: the overlay gets a transparent buffer when it is ordered in, as a window that is drawn into.
+    _usesContents = YES;
+    _styleFlags |= kCGSWindowStyleTransparent;
+
+    // The window covers the display its frame is the bounds of, so the toplevel goes fullscreen on that
+    // display's output; a frame that is no display's leaves the choice to the compositor.
+    union wl_argument fullscreenArgs[1] = {{.o = (struct wl_object *) [_waylandConnection outputProxyForDisplayRect: _frame]}};
     WaylandMarshal(_toplevel, WP_TOPLEVEL_SET_FULLSCREEN, NULL, 0, fullscreenArgs);
     [_waylandConnection flush];
 
@@ -1830,6 +1884,10 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
 // A buffer is made for each presentation, from a shared memory file the contents are copied to, and
 // destroyed once the compositor has released it.
 - (void) presentRect: (CGRect) rect {
+    // A window with a drawable surface (the GL layer draws to it, and its swaps attach the buffers) is presented by
+    // that surface: a buffer of the window's drawn contents would replace what it drew
+    if (_surfaceObject != nil)
+        return;
     if (_waylandConnection->_shm == NULL || _surface == NULL || ![self ensureRole])
         return;
     // A buffer follows the configure that answers the initial commit.

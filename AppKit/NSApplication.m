@@ -1243,11 +1243,29 @@ static void applicationDelegateNotifications(NSDelegateNotification notes[16]) {
     [self registerDelegate];
 }
 
+// The windows show the in-window menu strip only while the main menu has items, so they follow the menu's first and
+// last item.
+- (void) _mainMenuItemsDidChange: (NSNotification *) note {
+    for (NSWindow *window in [NSArray arrayWithArray: _windows]) {
+        if (![window isKindOfClass: [NSPanel class]])
+            [window setMenu: _mainMenu];
+    }
+}
+
 - (void) setMainMenu: (NSMenu *) menu {
     int i, count = [_windows count];
 
+    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+    [center removeObserver: self name: NSMenuDidAddItemNotification object: _mainMenu];
+    [center removeObserver: self name: NSMenuDidRemoveItemNotification object: _mainMenu];
     [_mainMenu autorelease];
     _mainMenu = [menu retain];
+    if (_mainMenu != nil) {
+        [center addObserver: self selector: @selector(_mainMenuItemsDidChange:)
+                       name: NSMenuDidAddItemNotification object: _mainMenu];
+        [center addObserver: self selector: @selector(_mainMenuItemsDidChange:)
+                       name: NSMenuDidRemoveItemNotification object: _mainMenu];
+    }
 
     for (i = 0; i < count; i++) {
         NSWindow *window = [_windows objectAtIndex: i];
@@ -1265,6 +1283,10 @@ static void applicationDelegateNotifications(NSDelegateNotification notes[16]) {
 
 - (void) setAutomaticCustomizeTouchBarMenuItemEnabled: (BOOL) enabled {
     NS_EXTRA(NSApplication, self)->_automaticCustomizeTouchBarMenuItemEnabled = enabled;
+}
+
+- (IBAction) toggleTouchBarCustomizationPalette: (id) sender {
+    // No Touch Bar: nothing to customize.
 }
 
 - (unsigned int) contextID {
@@ -2864,8 +2886,15 @@ static BOOL resignPending;
 // Set when the window system itself reported another client having the focus.
 static BOOL resignForced;
 
+static NSTimeInterval lastActivationTime;
+
+- (NSTimeInterval) _lastActivationTime {
+    return lastActivationTime;
+}
+
 - (void) _windowDidBecomeActive: (NSWindow *) window {
     resignPending = NO;
+    lastActivationTime = NSEventCurrentTime();
     // A window of this process has the input focus, which makes the process the front process:
     // CoreGraphics reports that itself from the window system's focus (and tells the other processes;
     // NSWorkspace's frontmostApplication follows it).
@@ -2933,6 +2962,14 @@ static BOOL resignForced;
         return;
     if (!forced && ![self _hasOnScreenWindow])
         return;
+    // A window of the application that was made key and shown a moment ago is about to receive the focus, which
+    // the window system reports after its own pass (as when a window is closed while its successor is ordered
+    // in). The focus that left the previous window did not go to another application.
+    if (!forced) {
+        for (NSWindow *window in _windows)
+            if ([window _awaitsPlatformActivation])
+                return;
+    }
 
     // The system's front process is no longer this application when the notifications go out, as on
     // macOS: the front process observers (HIToolbox's application events) run before them.
