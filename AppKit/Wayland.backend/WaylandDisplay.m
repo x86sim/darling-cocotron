@@ -27,6 +27,7 @@
 #import "../private-include/AppKit/NSGlobalMenu+Private.h"
 #import <OpenGL/CGLInternal.h>
 #include <dlfcn.h>
+#include <elfcalls.h>
 #import "WaylandColor.h"
 #import "WaylandLibrary.h"
 #import "WaylandPointerLock.h"
@@ -159,7 +160,7 @@ struct wl_proxy *WaylandCreateObject(struct wl_proxy *proxy, uint32_t opcode,
         exit(1);
     }
     if (kind != 0)
-        WL.wl_proxy_add_dispatcher(created, WaylandDispatch,
+        WL.wl_proxy_add_dispatcher(created, ELFCALLS_STRIP(WaylandDispatch),
                                    (void *) (uintptr_t) kind, object);
     return created;
 }
@@ -598,7 +599,7 @@ struct wl_proxy *WaylandCreateObject(struct wl_proxy *proxy, uint32_t opcode,
         exit(1);
     }
     if (kind != 0)
-        WL.wl_proxy_add_dispatcher(proxy, WaylandDispatch,
+        WL.wl_proxy_add_dispatcher(proxy, ELFCALLS_STRIP(WaylandDispatch),
                                    (void *) (uintptr_t) kind, object);
     return proxy;
 }
@@ -1299,6 +1300,18 @@ static NSUInteger buttonMaskForNumber(int64_t number) {
     _inputWindow = nil;
 }
 
+// The window a key event that arrived on window's surface is for: the key window, except for a menu or other
+// pop-up that holds the focus. A pop-up that cannot become the key window (a child panel the key window keeps
+// the keyboard for) does not hold the keyboard.
+- (WaylandWindow *) keyEventTargetForSurfaceWindow: (WaylandWindow *) window {
+    id keyPlatformWindow = [[NSApp keyWindow] platformWindow];
+    if ([keyPlatformWindow isKindOfClass: [WaylandWindow class]] &&
+        (window == nil || ![window isPopup] ||
+         ([window isGenericPopup] && ![[window delegate] canBecomeKeyWindow])))
+        return keyPlatformWindow;
+    return window;
+}
+
 // The window a key event is for, and where the pointer is in it (the NSEvent made from a CGEvent of the
 // keyboard). Key events belong to the key window whichever surface of the application the compositor gave
 // the focus to. That matters when the key window is a window with alpha 0, which is never shown and so
@@ -1317,9 +1330,7 @@ static NSUInteger buttonMaskForNumber(int64_t number) {
     }
     WaylandWindow *window = [self windowForSurface: (struct wl_proxy *) (intptr_t) CGEventGetIntegerValueField(
                                                             event, kCGSEventNativeWindow)];
-    id keyPlatformWindow = [[NSApp keyWindow] platformWindow];
-    if ([keyPlatformWindow isKindOfClass: [WaylandWindow class]] && (window == nil || ![window isPopup]))
-        window = keyPlatformWindow;
+    window = [self keyEventTargetForSurfaceWindow: window];
     NSWindow *delegate = [window delegate];
     if (delegate == nil)
         return NO;
@@ -1335,9 +1346,7 @@ static NSUInteger buttonMaskForNumber(int64_t number) {
         return event;
     WaylandWindow *window = [self windowForSurface: (struct wl_proxy *) (intptr_t) CGEventGetIntegerValueField(
                                                             cgEvent, kCGSEventNativeWindow)];
-    id keyPlatformWindow = [[NSApp keyWindow] platformWindow];
-    if ([keyPlatformWindow isKindOfClass: [WaylandWindow class]] && (window == nil || ![window isPopup]))
-        window = keyPlatformWindow;
+    window = [self keyEventTargetForSurfaceWindow: window];
     _inputSerial = (uint32_t) CGEventGetIntegerValueField(cgEvent, kCGSEventInputSerial);
     [_inputEvent release];
     _inputEvent = [event retain];

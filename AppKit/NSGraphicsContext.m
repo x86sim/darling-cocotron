@@ -22,6 +22,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 #import <CoreGraphics/CoreGraphicsPrivate.h>
 #import <AppKit/NSRaise.h>
 #import <AppKit/NSWindow-Private.h>
+#import <AppKit/AKThreadShared.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <QuartzCore/CIContext.h>
 #import "NSGraphics-Private.h"
@@ -138,7 +139,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 }
 
 static NSMutableArray *_contextStack() {
-    NSMutableDictionary *shared = [NSCurrentThread() sharedDictionary];
+    NSMutableDictionary *shared = AKThreadSharedDictionary();
     NSMutableArray *stack = [shared objectForKey: @"NSGraphicsContext.stack"];
 
     if (stack == nil) {
@@ -150,7 +151,7 @@ static NSMutableArray *_contextStack() {
 }
 
 static NSGraphicsContext *_currentContext() {
-    NSMutableDictionary *shared = [NSCurrentThread() sharedDictionary];
+    NSMutableDictionary *shared = AKThreadSharedDictionary();
     id result = [shared objectForKey: @"NSGraphicsContext"];
 
     if (result == [NSNull null])
@@ -180,7 +181,7 @@ NSMutableArray *NSCurrentFocusStack() {
 }
 
 + (void) setCurrentContext: (NSGraphicsContext *) context {
-    NSMutableDictionary *shared = [NSCurrentThread() sharedDictionary];
+    NSMutableDictionary *shared = AKThreadSharedDictionary();
 
     if (context == nil)
         [shared setObject: [NSNull null] forKey: @"NSGraphicsContext"];
@@ -242,11 +243,11 @@ NSMutableArray *NSCurrentFocusStack() {
 }
 
 - (void) setImageInterpolation: (NSImageInterpolation) value {
-    CGContextSetInterpolationQuality(NS_EXTRA(NSGraphicsContext, self)->_graphicsPort, value);
+    CGContextSetInterpolationQuality(NS_EXTRA(NSGraphicsContext, self)->_graphicsPort, (CGInterpolationQuality)value);
 }
 
 - (void) setColorRenderingIntent: (NSColorRenderingIntent) value {
-    CGContextSetRenderingIntent(NS_EXTRA(NSGraphicsContext, self)->_graphicsPort, value);
+    CGContextSetRenderingIntent(NS_EXTRA(NSGraphicsContext, self)->_graphicsPort, (CGColorRenderingIntent)value);
     NS_EXTRA(NSGraphicsContext, self)->_renderingIntent = value;
 }
 
@@ -326,7 +327,7 @@ NSMutableArray *NSCurrentFocusStack() {
 }
 
 - (NSImageInterpolation) imageInterpolation {
-    return CGContextGetInterpolationQuality(NS_EXTRA(NSGraphicsContext, self)->_graphicsPort);
+    return (NSImageInterpolation)CGContextGetInterpolationQuality(NS_EXTRA(NSGraphicsContext, self)->_graphicsPort);
 }
 
 - (NSColorRenderingIntent) colorRenderingIntent {

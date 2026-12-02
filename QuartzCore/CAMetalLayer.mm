@@ -19,6 +19,7 @@
 
 #define GL_GLEXT_PROTOTYPES 1
 #import "CAMetalLayerInternal.h"
+#import "CAMetalZeroCopy.h"
 #import "CAMetalDrawableInternal.h"
 #import "CAEDRMetadataInternal.h"
 #import <objc/runtime.h>
@@ -37,6 +38,9 @@
 #endif
 
 #include <algorithm>
+#include <mutex>
+#include <time.h>
+#include "CAMetalLogLimiter.h"
 
 #import "CALayerInternal.h"
 
@@ -1207,6 +1211,8 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
 	CGLContextObj prev = CGLGetCurrentContext();
 	CGLSetCurrentContext(NS_EXTRA(CALayer, self)->_context.glContext);
 
+	CAMetalZeroCopyFlushDeferredGLObjects(NS_EXTRA(CALayer, self)->_context.glContext);
+
 	// ask the context once whether it can wait on the drawables' semaphores
 	if (_semaphoreProbeContext != NS_EXTRA(CALayer, self)->_context.glContext) {
 		_glImportsSemaphores = CAMetalDrawableGLImportsSemaphores();
@@ -1226,6 +1232,8 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
 		}
 		_usableDrawablesBitmap |= 1u << i;
 	}
+
+	_drawablesUseDMABuf = _drawables[0] && _drawables[0]->texture()->usesDMABuf();
 
 	// now signal the right number of waiters
 	for (size_t i = 0; i < _maximumDrawableCount; ++i) {
@@ -1293,6 +1301,12 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
 		}
 	}
 
+	// The zero-copy path failed (and said why): the drawables made for it are made again for the CPU path.
+	if (_drawablesUseDMABuf && CAMetalZeroCopyFailed()) {
+		_drawablesUseDMABuf = NO;
+		[self recreateDrawables];
+	}
+
 	std::shared_ptr<CAMetalDrawableActual> drawable = nullptr;
 
 	[_drawableCondition lock];
@@ -1304,15 +1318,59 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
 	[_drawableCondition unlock];
 
 	if (drawable) {
-		CAMetalDrawableWarnIfDisplayedOnAnotherDevice(std::dynamic_pointer_cast<Indium::PrivateDevice>(((MTLDeviceInternal*)_device).device));
+		if (!drawable->texture()->usesDMABuf()) {
+			CAMetalDrawableWarnIfDisplayedOnAnotherDevice(std::dynamic_pointer_cast<Indium::PrivateDevice>(((MTLDeviceInternal*)_device).device));
+		}
 
 		// wait for the drawable to be fully rendered before copying it to the render texture
 		// (this is a GPU-side wait)
-		drawable->synchronizeRender();
+		// A drawable that cannot be synchronized (the device was lost) is not copied: the frame is skipped,
+		// and the drawable still goes through the presented bookkeeping below so the queue does not stall.
+		try {
+			drawable->synchronizeRender();
 
-		reportGLErrors();
-		glCopyImageSubData(drawable->texture()->glTexture(), GL_TEXTURE_2D, 0, 0, 0, 0, _tex, GL_TEXTURE_2D, 0, 0, 0, 0, _drawableSize.width, _drawableSize.height, 1);
-		reportGLErrors();
+			reportGLErrors();
+			const BOOL shared = drawable->texture()->usesDMABuf();
+			if (shared) {
+				// an imported image can be refused by the copy while it imports and reads back fine: look at the copy itself
+				CAMetalZeroCopyClearGLErrors();
+			}
+			glCopyImageSubData(drawable->texture()->glTexture(), GL_TEXTURE_2D, 0, 0, 0, 0, _tex, GL_TEXTURE_2D, 0, 0, 0, 0, _drawableSize.width, _drawableSize.height, 1);
+			if (shared) {
+				std::string why;
+				if (CAMetalZeroCopyCopyFailed(why)) {
+					CAMetalZeroCopyFail(why);
+					throw CAMetalZeroCopyFallback();
+				}
+			}
+			reportGLErrors();
+			// The copy is the only read of the drawable's image: give it back to Vulkan.
+			drawable->handBack();
+			if (CAMetalZeroCopyVerifyEnabled()) {
+				[self sampleCompositedFrame];
+			}
+		} catch (const CAMetalZeroCopyFallback&) {
+			// CAMetalZeroCopyFail logged why; the frame is skipped and the drawables are made again for the CPU path.
+		} catch (const std::exception& e) {
+			// A device that is lost fails every frame after this one: say so, then once in a while.
+			static std::mutex limiterLock;
+			static CAMetalLogLimiter limiter = {};
+			uint64_t heldBack = 0;
+			bool report;
+			{
+				std::lock_guard<std::mutex> guard(limiterLock);
+				struct timespec now;
+				clock_gettime(CLOCK_MONOTONIC, &now);
+				report = CAMetalLogLimiterAllow(&limiter, now.tv_sec + now.tv_nsec / 1e9, 10.0, &heldBack);
+			}
+			if (report) {
+				if (heldBack > 0) {
+					NSLog(@"CAMetalLayer: skipping a frame: %s (%llu frames skipped since the last report)", e.what(), (unsigned long long)heldBack);
+				} else {
+					NSLog(@"CAMetalLayer: skipping a frame: %s", e.what());
+				}
+			}
+		}
 	}
 
 	@synchronized(self) {
@@ -1324,6 +1382,38 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
 		}
 		_lastPresentedDrawable = drawable;
 	}
+}
+
+// Reads the colours at the centres of the four quadrants of the layer's texture, for tests (see -copyCompositedSamples:).
+- (void)sampleCompositedFrame
+{
+	const GLsizei width = _drawableSize.width, height = _drawableSize.height;
+	if (_tex == 0 || width <= 0 || height <= 0) {
+		return;
+	}
+	uint32_t samples[4] = {};
+	for (int quadrant = 0; quadrant < 4; ++quadrant) {
+		const GLint x = (quadrant % 2 == 0 ? width / 4 : 3 * width / 4);
+		const GLint y = (quadrant / 2 == 0 ? height / 4 : 3 * height / 4);
+		glGetTextureSubImage(_tex, 0, MIN(x, width - 1), MIN(y, height - 1), 0, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, sizeof(samples[quadrant]), &samples[quadrant]);
+	}
+	reportGLErrors();
+	@synchronized(self) {
+		memcpy(_compositedSamples, samples, sizeof(samples));
+		++_compositedSampleCount;
+	}
+}
+
+- (BOOL)copyCompositedSamples: (uint32_t*)samples count: (uint64_t*)count
+{
+	@synchronized(self) {
+		if (_compositedSampleCount == 0) {
+			return NO;
+		}
+		memcpy(samples, _compositedSamples, sizeof(_compositedSamples));
+		*count = _compositedSampleCount;
+	}
+	return YES;
 }
 
 - (NSNumber*)_textureId
@@ -1383,7 +1473,7 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
 // a blank bitmap, which the contents path would then upload over _tex.
 - (void)display
 {
-	[NS_EXTRA(CALayer, self)->_context startTimerIfNeeded];
+	[self _startContextTimer];
 }
 
 //
@@ -1423,6 +1513,7 @@ static CFStringRef defaultColorspaceName(MTLPixelFormat pixelFormat)
 	CGLContextObj prev = CGLGetCurrentContext();
 	if (previous.glContext) {
 		CGLSetCurrentContext(previous.glContext);
+		CAMetalZeroCopyFlushDeferredGLObjects(previous.glContext);
 		if (_tex != 0) {
 			glDeleteTextures(1, &_tex);
 		}
@@ -1454,3 +1545,15 @@ MTL_UNSUPPORTED_CLASS
 #endif
 
 @end
+
+#if DARLING_METAL_ENABLED
+
+// For tests (see CAMetalZeroCopy.h): the samples of the last frame that `layer` composited.
+extern "C" BOOL CAMetalLayerCopyCompositedSamples(CAMetalLayer* layer, uint32_t* samples, uint64_t* count) {
+	if (![layer respondsToSelector: @selector(copyCompositedSamples:count:)]) {
+		return NO;
+	}
+	return [(CAMetalLayerInternal*)layer copyCompositedSamples: samples count: count];
+}
+
+#endif

@@ -4,6 +4,7 @@
 #import "CTFontSPI.h"
 #import <Foundation/Foundation.h>
 #import <Onyx2D/O2Font_freetype.h>
+#include <pthread.h>
 
 const CFStringRef kCTFontURLAttribute = CFSTR("NSCTFontFileURLAttribute");
 const CFStringRef kCTFontNameAttribute = CFSTR("NSFontNameAttribute");
@@ -122,12 +123,41 @@ static NSString *stringAttribute(NSDictionary *attributes, CFStringRef key);
 // NSFontDescriptor and CTFontDescriptorRef are toll-free bridged, so the
 // functions may be given an NSFontDescriptor: AppKit gives the CoreText
 // descriptor with its attributes (as an NSFont gives its CTFont, see ktFont()).
+//
+// A descriptor of any other class was made by another CoreText, such as the dyld shared
+// cache's NSCTFontDescriptor, whose methods are written on top of the CTFontDescriptor
+// functions with self as the descriptor. Sending it this class's messages could recurse
+// without end, and there is no message that reads its attributes without calling back
+// into these functions. It is read as a descriptor without attributes, its class reported
+// once, so the loss is visible.
+static KTFontDescriptor *foreignDescriptor(id object) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static NSMutableSet *reported;
+    static KTFontDescriptor *empty;
+
+    NSString *name = NSStringFromClass([object class]);
+    pthread_mutex_lock(&lock);
+    if (reported == nil) {
+        reported = [[NSMutableSet alloc] init];
+        empty = [[KTFontDescriptor alloc] initWithAttributes: nil fontData: nil];
+    }
+    BOOL first = ![reported containsObject: name];
+    if (first)
+        [reported addObject: name];
+    pthread_mutex_unlock(&lock);
+    if (first)
+        NSLog(@"CoreText: a font descriptor of class %@ was not created by this CoreText, so its "
+              @"attributes cannot be read; it is treated as having none", name);
+    return empty;
+}
+
 static KTFontDescriptor *descriptorObject(CTFontDescriptorRef descriptor) {
     id object = (id) descriptor;
-    if (object != nil && ![object isKindOfClass: [KTFontDescriptor class]] &&
-        [object respondsToSelector: @selector(_coreTextFontDescriptor)])
+    if (object == nil || [object isKindOfClass: [KTFontDescriptor class]])
+        return (KTFontDescriptor *) object;
+    if ([object respondsToSelector: @selector(_coreTextFontDescriptor)])
         return (KTFontDescriptor *) [object performSelector: @selector(_coreTextFontDescriptor)];
-    return (KTFontDescriptor *) object;
+    return foreignDescriptor(object);
 }
 
 CTFontDescriptorRef KTFontDescriptorCreateWithFontData(CFDictionaryRef attributes,
@@ -299,6 +329,17 @@ bool CTFontDescriptorIsSystemUIFont(CTFontDescriptorRef descriptor)
     return [value isKindOfClass: [NSNumber class]] && [value boolValue];
 }
 
+// GUESS (rung 6): no public header or documentation gives the signature of CTFontDescriptorCopyNameForSystemFontOfWeight, and
+// none is installed. The name says: copy the name of the system font for a weight. Cocotron has one system font whatever the
+// weight (CTFontCreateUIFontForLanguage and +[NSFont systemFontOfSize:] name it "San Francisco"; bold is a trait applied
+// afterwards), so that name is the answer for every weight, as a new CFString. Nothing is read from the argument and nothing
+// is written through it, so a wrong argument or result type cannot corrupt memory. Tried first: NULL, which makes the cache's
+// +[NSFont systemFontOfSize:weight:] stop with a silent SIGTRAP instead of the named abort.
+CFStringRef CTFontDescriptorCopyNameForSystemFontOfWeight(CGFloat weight)
+{
+    return CFStringCreateCopy(kCFAllocatorDefault, CFSTR("San Francisco"));
+}
+
 CFTypeRef CTFontDescriptorCopyLocalizedAttribute(CTFontDescriptorRef descriptor,
                                                 CFStringRef attribute,
                                                 CFStringRef *language)
@@ -419,6 +460,19 @@ CFArrayRef CTFontDescriptorCreateMatchingFontDescriptors(CTFontDescriptorRef des
     if ([matches count] == 0)
         return NULL;
     return (CFArrayRef) [matches copy];
+}
+
+// Not in the SDK headers, but exported by CoreText on macOS. Reading it on macOS 10.14.4 and 26.7.3: the third argument is a
+// dictionary of options; with a NULL, an empty or a kCTFontCollection... options dictionary (and with an unknown key) the
+// result has the same descriptors as the plain match, and a NULL result for no match or a NULL descriptor. The faces come in
+// the plain match order on 10.14.4 (26.7.3 returns the same faces in a different, unspecified order when a dictionary is
+// passed). This CoreText has one installed set of faces, so the options have nothing to narrow.
+// Test: tests/coretext-font-descriptor-matching-with-options.c
+CFArrayRef CTFontDescriptorCreateMatchingFontDescriptorsWithOptions(CTFontDescriptorRef descriptor,
+                                                                   CFSetRef mandatoryAttributes,
+                                                                   CFDictionaryRef options)
+{
+    return CTFontDescriptorCreateMatchingFontDescriptors(descriptor, mandatoryAttributes);
 }
 
 CTFontDescriptorRef CTFontDescriptorCreateMatchingFontDescriptor(CTFontDescriptorRef descriptor,
@@ -605,6 +659,10 @@ static const KTTextStyleMetrics *textStyleMetrics(CFStringRef style)
         { &kCTUIFontTextStyleCaption1, 10, &kCTFontWeightRegular, 13, 12, &kCTFontWeightRegular, 16 },
         { &kCTUIFontTextStyleShortCaption1, 10, &kCTFontWeightRegular, 11, 12, &kCTFontWeightRegular, 14 },
         { &kCTUIFontTextStyleCaption2, 10, &kCTFontWeightMedium, 13, 11, &kCTFontWeightRegular, 13 },
+        // The same values on every platform at every category up to the default one (observed on macOS 26.7.3).
+        { &kCTUIFontTextStyleExtraLargeTitle, 36, &kCTFontWeightBold, 42, 36, &kCTFontWeightBold, 42 },
+        { &kCTUIFontTextStyleExtraLargeTitle2, 28, &kCTFontWeightBold, 34, 28, &kCTFontWeightBold, 34 },
+        { &kCTUIFontTextStyleCaption3, 10.5, &kCTFontWeightMedium, 14, 10.5, &kCTFontWeightMedium, 14 },
     };
     if (style == NULL || CFGetTypeID(style) != CFStringGetTypeID())
         return NULL;
@@ -658,6 +716,26 @@ CTFontDescriptorRef CTFontDescriptorCreateWithTextStyle(CFStringRef style, CFStr
                                                                      : kCTFontUIFontSystem;
     CTFontDescriptorRef descriptor = CTFontDescriptorCreateForUIType(type, metrics->macSize, language);
     return descriptorAddingAttribute(descriptor, kCTFontDescriptorTextStyleAttribute, style);
+}
+
+// CTFontDescriptorCreateWithTextStyleAndAttributes() is not declared by a public header. Called as (style,
+// sizeCategory, attributes) on macOS 26.7.3 it answers the descriptor of the text style with the attributes merged
+// in: the size of the style is kept, a size attribute replaces it, and a kCTFontWeightTrait of 0.4 gives the bold
+// face of the system UI font in the size of the style. That is what this does, as the composition of
+// CTFontDescriptorCreateWithTextStyle() and CTFontDescriptorCreateCopyWithAttributes().
+// QUIRK: macOS answers a descriptor for a style it does not know (named Helvetica) and for a NULL style, where
+// CTFontDescriptorCreateWithTextStyle() of this implementation, and so this, answers NULL. Evidence: black-box
+// observation on macOS 26.7.3 (tier 2). Not changed here: tests/coretext-spi-descriptors.c pins the NULL of the base.
+// Test: tests/coretext-system-font-descriptor.c (testTextStyleWithAttributes)
+CTFontDescriptorRef CTFontDescriptorCreateWithTextStyleAndAttributes(CFStringRef style, CFStringRef sizeCategory,
+                                                                     CFDictionaryRef attributes)
+{
+    CTFontDescriptorRef descriptor = CTFontDescriptorCreateWithTextStyle(style, sizeCategory, NULL);
+    if (descriptor == NULL || attributes == NULL || CFGetTypeID(attributes) != CFDictionaryGetTypeID())
+        return descriptor;
+    CTFontDescriptorRef result = CTFontDescriptorCreateCopyWithAttributes(descriptor, attributes);
+    CFRelease(descriptor);
+    return result;
 }
 
 // The descriptor of the face fontconfig resolves a name to, by family and

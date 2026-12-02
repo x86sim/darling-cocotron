@@ -1,4 +1,5 @@
 #import "DarlingLayout.h"
+#import <AppKit/NSClipView.h>
 #import <AppKit/NSLayoutConstraint.h>
 #import <AppKit/NSLayoutGuide.h>
 #import "NSViewLayoutInternal.h"
@@ -17,10 +18,21 @@
 @end
 
 static uint64_t layoutGeneration = 1;
+// The generation of the latest change that was not only an invalidated intrinsic size: a pass that began
+// before it has to be made again.
+static uint64_t structuralGeneration = 1;
 static NSView *viewBeingPlaced;
 
 void DarlingLayoutInputsChanged(void) {
-    __atomic_add_fetch(&layoutGeneration, 1, __ATOMIC_RELAXED);
+    uint64_t generation = __atomic_add_fetch(&layoutGeneration, 1, __ATOMIC_RELAXED);
+    uint64_t seen = __atomic_load_n(&structuralGeneration, __ATOMIC_RELAXED);
+    while (seen < generation &&
+           !__atomic_compare_exchange_n(&structuralGeneration, &seen, generation, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        ;
+}
+
+uint64_t DarlingLayoutIntrinsicSizeInvalidated(void) {
+    return __atomic_add_fetch(&layoutGeneration, 1, __ATOMIC_RELAXED);
 }
 
 uint64_t DarlingLayoutGeneration(void) {
@@ -32,7 +44,21 @@ BOOL DarlingLayoutIsPlacing(NSView *view) {
 }
 
 namespace {
-struct Geometry { kiwi::Variable x, y, width, height; };
+// What a pass read from a view besides its frame and constraints, each only if the pass used it. A view whose
+// intrinsic size was invalidated has the solver give the same result when it still answers the same.
+struct ViewReads {
+    bool intrinsic = false, insets = false, firstBaseline = false, lastBaseline = false;
+    NSSize intrinsicSize = NSZeroSize;
+    NSEdgeInsets alignmentInsets = NSEdgeInsetsMake(0, 0, 0, 0);
+    CGFloat firstBaselineOffset = 0, lastBaselineOffset = 0;
+    // The hugging and compression resistance priorities, by orientation, that came with the intrinsic size.
+    NSLayoutPriority hugging[2] = {0, 0}, compression[2] = {0, 0};
+};
+
+struct Geometry {
+    kiwi::Variable x, y, width, height;
+    ViewReads reads;
+};
 
 // Identifies a required constraint from one pass to the next: the NSLayoutConstraint it stands
 // for, or the item a generated constraint (frame, autoresizing, size floor) belongs to and its
@@ -121,6 +147,15 @@ public:
         return true;
     }
 
+    // -fittingSize runs on the same engine as the window fit, without recording the generation it read at.
+    void forgetReads() { intrinsicSizesKnown = false; }
+
+    // Whether the views of the subtree whose intrinsic size was invalidated after generation `since` still answer
+    // what the last pass read from them (a view that pass read nothing from is no input of it).
+    bool intrinsicSizesUnchanged(NSView *view, uint64_t since) {
+        return intrinsicSizesKnown && !busy && unchangedSince(view, since);
+    }
+
 private:
     Mode mode;
     kiwi::Solver solver;
@@ -129,9 +164,16 @@ private:
     // The constraints in the solver.
     std::map<Key, kiwi::Constraint> installed;
     int passesFromScratch = 0; // after a pass that needed it, the next ones start from scratch
+    // Whether the reads in the geometry are those of the last pass, which ran to its end.
+    bool intrinsicSizesKnown = false;
     bool editing = false;     // the root's size edit variables are in the solver
     bool rebuilt = false;     // the solver holds a full rebuild, not the incremental state
-    bool conflicted = false;  // the last pass had to break a required constraint
+    // The required constraints the last full rebuild had to break, and all the required constraints
+    // it was given. While a pass is given the same ones the broken ones stay out of the solver and
+    // the pass is solved incrementally, as a required constraint that conflicts is broken once, not
+    // again each time the layout runs.
+    std::map<Key, kiwi::Constraint> broken, scratchRequired;
+    NSSize scratchRootSize = NSZeroSize; // the root's size then: a constraint that conflicted with it may not now
     size_t retired = 0;       // items dropped since the solver was made
 
     // Per pass.
@@ -160,6 +202,7 @@ private:
             engine.begin(view);
         }
         ~Pass() {
+            engine.intrinsicSizesKnown = done;
             if (!done)
                 engine.reset();
             engine.end();
@@ -168,6 +211,8 @@ private:
     };
 
     void begin(NSView *view) {
+        intrinsicSizesKnown = false;
+        for (auto &entry : geometry) entry.second.reads = ViewReads();
         root = view;
         constraints = [[NSMutableArray alloc] init];
         collect(root);
@@ -186,6 +231,40 @@ private:
         root = nil;
         traversal.clear(); guides.clear(); seen.clear();
         required.clear(); soft.clear(); rootSize.clear(); optional.clear();
+    }
+
+    bool unchangedSince(NSView *view, uint64_t since) {
+        if ([view _intrinsicInvalidatedAt] > since) {
+            auto found = geometry.find(view);
+            if (found == geometry.end())
+                return false;
+            const ViewReads &read = found->second.reads;
+            if (read.intrinsic) {
+                NSSize now = [view _intrinsicContentSizeForLayout];
+                if (now.width != read.intrinsicSize.width || now.height != read.intrinsicSize.height)
+                    return false;
+                // A button's default hugging priority follows its bezel and image, which are invalidated, not set.
+                for (int axis = 0; axis < 2; ++axis)
+                    if ([view contentHuggingPriorityForOrientation:(NSLayoutConstraintOrientation)axis] != read.hugging[axis] ||
+                        [view contentCompressionResistancePriorityForOrientation:(NSLayoutConstraintOrientation)axis] !=
+                                read.compression[axis])
+                        return false;
+            }
+            if (read.insets) {
+                NSEdgeInsets now = [view alignmentRectInsets];
+                if (now.top != read.alignmentInsets.top || now.left != read.alignmentInsets.left ||
+                    now.bottom != read.alignmentInsets.bottom || now.right != read.alignmentInsets.right)
+                    return false;
+            }
+            if (read.firstBaseline && [view firstBaselineOffsetFromTop] != read.firstBaselineOffset)
+                return false;
+            if (read.lastBaseline && [view lastBaselineOffsetFromBottom] != read.lastBaselineOffset)
+                return false;
+        }
+        for (NSView *child in [view subviews])
+            if (!unchangedSince(child, since))
+                return false;
+        return true;
     }
 
     void reset() {
@@ -233,6 +312,10 @@ private:
                 attr = rtl ? NSLayoutAttributeLeft : NSLayoutAttributeRight;
         }
         NSEdgeInsets insets = isGuide ? NSEdgeInsetsMake(0, 0, 0, 0) : [view alignmentRectInsets];
+        if (!isGuide) {
+            g.reads.insets = true;
+            g.reads.alignmentInsets = insets;
+        }
         // Insets name the visual sides; y runs downwards in the solver.
         kiwi::Expression left = g.x + insets.left;
         kiwi::Expression right = g.x + g.width - insets.right;
@@ -249,10 +332,14 @@ private:
         case NSLayoutAttributeCenterY: return (above + below) * 0.5;
         case NSLayoutAttributeFirstBaseline:
             if (isGuide) break;
-            return above + [view firstBaselineOffsetFromTop];
+            g.reads.firstBaseline = true;
+            g.reads.firstBaselineOffset = [view firstBaselineOffsetFromTop];
+            return above + g.reads.firstBaselineOffset;
         case NSLayoutAttributeLastBaseline:
             if (isGuide) break;
-            return below - [view lastBaselineOffsetFromBottom];
+            g.reads.lastBaseline = true;
+            g.reads.lastBaselineOffset = [view lastBaselineOffsetFromBottom];
+            return below - g.reads.lastBaselineOffset;
         default:
             break;
         }
@@ -275,6 +362,14 @@ private:
     void intrinsic(NSView *view, Geometry &g) {
         NSSize size = [view _intrinsicContentSizeForLayout];
         NSEdgeInsets insets = [view alignmentRectInsets];
+        g.reads.intrinsic = true;
+        g.reads.intrinsicSize = size;
+        for (int axis = 0; axis < 2; ++axis) {
+            g.reads.hugging[axis] = [view contentHuggingPriorityForOrientation:(NSLayoutConstraintOrientation)axis];
+            g.reads.compression[axis] = [view contentCompressionResistancePriorityForOrientation:(NSLayoutConstraintOrientation)axis];
+        }
+        g.reads.insets = true;
+        g.reads.alignmentInsets = insets;
         // The intrinsic size is that of the alignment rectangle.
         kiwi::Expression dimensions[] = {g.width - (insets.left + insets.right),
                                          g.height - (insets.top + insets.bottom)};
@@ -406,13 +501,26 @@ private:
     void solve() {
         build();
         // A conflict is resolved by the full rebuild, which breaks the constraints that come
-        // last, as long as the conflict lasts.
-        if (conflicted || passesFromScratch > 0) {
+        // last, for as long as the required constraints are not the ones it was made with.
+        if (passesFromScratch > 0) {
             if (passesFromScratch > 0) --passesFromScratch;
+            solveFromScratch();
+        } else if (!broken.empty() && !sameRequired()) {
             solveFromScratch();
         } else if (!solveIncrementally()) {
             solveFromScratch();
         }
+    }
+
+    // Whether this pass's required constraints are those of the last full rebuild.
+    bool sameRequired() const {
+        if (required.size() != scratchRequired.size()) return false;
+        if (mode == LayoutMode && !NSEqualSizes([root bounds].size, scratchRootSize)) return false;
+        for (const Item &item : required) {
+            auto found = scratchRequired.find(item.key);
+            if (found == scratchRequired.end() || !sameConstraint(found->second, item.constraint)) return false;
+        }
+        return true;
     }
 
     // Brings the solver's required constraints and root size up to date with this pass's and
@@ -425,7 +533,8 @@ private:
             retired = 0;
         }
         std::map<Key, const kiwi::Constraint *> wanted;
-        for (const Item &item : required) wanted.emplace(item.key, &item.constraint);
+        for (const Item &item : required)
+            if (!broken.count(item.key)) wanted.emplace(item.key, &item.constraint);
         for (const Item &item : soft) wanted.emplace(item.key, &item.constraint);
         for (auto entry = installed.begin(); entry != installed.end();) {
             auto found = wanted.find(entry->first);
@@ -439,7 +548,7 @@ private:
         try {
             for (const std::vector<Item> *items : {&required, &soft}) {
                 for (const Item &item : *items) {
-                    if (installed.count(item.key)) continue;
+                    if (installed.count(item.key) || broken.count(item.key)) continue;
                     solver.addConstraint(item.constraint);
                     installed.emplace(item.key, item.constraint);
                 }
@@ -488,20 +597,27 @@ private:
         reset();
         retired = 0;
         rebuilt = true;
-        conflicted = false;
-        auto addRequired = [&](const kiwi::Constraint &constraint, NSLayoutConstraint *source) {
+        std::map<Key, kiwi::Constraint> previouslyBroken;
+        previouslyBroken.swap(broken);
+        scratchRequired.clear();
+        scratchRootSize = [root bounds].size;
+        for (const Item &item : required) scratchRequired.emplace(item.key, item.constraint);
+        auto addRequired = [&](const kiwi::Constraint &constraint, const Item *item) {
             try {
                 solver.addConstraint(constraint);
             } catch (const kiwi::UnsatisfiableConstraint &) {
-                conflicted = true;
+                // The root's size is added first, to an empty solver: only a constraint of the item can conflict.
+                broken.emplace(item->key, constraint);
+                auto known = previouslyBroken.find(item->key);
+                if (known != previouslyBroken.end() && sameConstraint(known->second, constraint)) return;
                 NSLog(@"Unable to simultaneously satisfy constraints. Will attempt to recover by breaking constraint %@",
-                      source ? [source description] : @"(a view frame)");
+                      item->source ? [item->source description] : @"(a view frame)");
             }
         };
         for (const kiwi::Constraint &constraint : rootSize)
-            addRequired(constraint, nil);
+            solver.addConstraint(constraint);
         for (const Item &item : required)
-            addRequired(item.constraint, item.source);
+            addRequired(item.constraint, &item);
         solvePriorities();
     }
 
@@ -552,8 +668,13 @@ private:
                                          g.width.value(), g.height.value());
             if (![parent isFlipped])
                 relative.origin.y = p.height.value() - relative.origin.y - relative.size.height;
-            relative.origin.x += [parent bounds].origin.x;
-            relative.origin.y += [parent bounds].origin.y;
+            // A clip view's bounds origin is its scroll position, which is no layout input: the view
+            // it scrolls keeps its frame, or every layout pass would scroll the document back.
+            // Test: tests/appkit-layout-clipview-document-keeps-frame.m
+            if (![parent isKindOfClass:[NSClipView class]]) {
+                relative.origin.x += [parent bounds].origin.x;
+                relative.origin.y += [parent bounds].origin.y;
+            }
             frames.push_back(std::make_pair(view, relative));
         }
         NSMutableArray *keep = [NSMutableArray arrayWithCapacity:frames.size()];
@@ -629,6 +750,20 @@ void DarlingLayoutSetLastGeneration(NSView *root, DarlingLayoutKind kind, uint64
     layoutEngines(root, true)->generations[kind] = generation;
 }
 
+BOOL DarlingLayoutPassNeeded(NSView *root, DarlingLayoutKind kind) {
+    uint64_t current = DarlingLayoutGeneration();
+    _NSViewLayoutEngines *engines = layoutEngines(root, false);
+    uint64_t last = engines ? engines->generations[kind] : 0;
+    if (last == current)
+        return NO;
+    Engine *engine = engines ? (kind == DarlingLayoutKindLayout ? engines->layout : engines->fit) : nullptr;
+    if (engine == nullptr || __atomic_load_n(&structuralGeneration, __ATOMIC_RELAXED) > last ||
+        !engine->intrinsicSizesUnchanged(root, last))
+        return YES;
+    engines->generations[kind] = current;
+    return NO;
+}
+
 NSSize DarlingLayoutFittingSize(NSView *root) {
     bool temporary;
     Engine *engine = engineFor(root, Engine::FitMode, &temporary);
@@ -639,6 +774,7 @@ NSSize DarlingLayoutFittingSize(NSView *root) {
         result = NSZeroSize;
     }
     if (temporary) delete engine;
+    else engine->forgetReads();
     return result;
 }
 

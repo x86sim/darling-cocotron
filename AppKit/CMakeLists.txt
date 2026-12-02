@@ -22,6 +22,10 @@ add_compile_definitions(
 
 set(OpenGL_GL_PREFERENCE "GLVND")
 
+# The X11 headers declare Cursor as the ID of a pointer shape, and the QuickDraw headers (ApplicationServices) as the
+# structure of a cursor: AppKit sources use the first.
+add_definitions(-DQD_NO_CURSOR_TYPEDEF)
+
 find_package(X11 REQUIRED)
 if (NOT X11_Xrandr_FOUND)
 	message(FATAL_ERROR "XRandR not found")
@@ -99,6 +103,8 @@ set(AppKit_sources
 	NSPDFImageRep.m
 	NSImageSystemTemplates.m
 	NSPICTImageRep.m
+	NSPrivateClassPlaceholders.m
+	NSCGImageRep.m
 	NSScroller.m
 	NSScrollingMomentum.m
 	NSCustomImageRep.m
@@ -265,6 +271,7 @@ set(AppKit_sources
 	NSTextView.subproj/NSTextViewSharedData.m
 	NSTextView.subproj/NSTextKit2.m
 	NSTextView.subproj/NSSubTextStorage.m
+	NSTextView.subproj/NSArray+NSRangeSearch.m
 	NSTextView.subproj/NSRulerMarker+NSTextExtensions.m
 	NSTextView.subproj/NSSecureLayoutManager.m
 	NSTextView.subproj/NSUndoTextOperation.m
@@ -291,6 +298,7 @@ set(AppKit_sources
 	NSColorSpace.m
 	DarlingLayout.mm
 	NSView.m
+	NSConstraintBasedLayoutHostingView.m
 
 	NSAnimation/NSAnimation.m
 	NSAnimation/NSViewAnimation.m
@@ -308,6 +316,8 @@ set(AppKit_sources
 	NSCIImageRep.m
 	NSPrintProgressPanelController.m
 	NSHelpManager.m
+	UIFont.m
+	NSLocalizedUserInterface.m
 	NSProgressIndicator.m
 	NSQuickDrawView.m
 	NSFontCollection.m
@@ -368,6 +378,7 @@ set(AppKit_sources
 	NSImageDrawingCache.m
 	NSNextStepFrame.m
 	NSPreviewRepresentingActivityItem.m
+	NSPrivateImageFunctions.m
 
 	NSKeyValueBinding/NSObject+BindingSupport.m
 	NSKeyValueBinding/NSBinder.m
@@ -381,6 +392,8 @@ set(AppKit_sources
 	NSPredicateEditorRowTemplate.m
 	NSFilePromiseProvider.m
 	NSFileWrapperExtensions.m
+	NSStubForwarding.m
+	NSPrivateStubClasses.m
 
 	NSToolbar.subproj/NSToolbarItemGroup.m
 	NSToolbar.subproj/NSTrackingSeparatorToolbarItem.m
@@ -390,7 +403,9 @@ set(AppKit_sources
 	NSToolbar.subproj/NSToolbarItem.m
 	NSToolbar.subproj/NSMenuToolbarItem.m
 	NSToolbar.subproj/NSSearchToolbarItem.m
+	NSToolbar.subproj/NSSharingServicePickerToolbarItem.m
 	NSToolbar.subproj/NSToolbarCustomizationPalette.m
+	NSToolbar.subproj/NSSeparatorToolbarItem.m
 	NSToolbar.subproj/NSToolbarItemView.m
 
 	NSBitmapImageRep.m
@@ -462,12 +477,14 @@ set(AppKit_sources
 	NSTouchBar.m
 	NSTreeNode.m
 	NSVisualEffectView.m
+	NSPrivateUnimplemented.m
 	NSOpenGLLayer.m
 	NSCollectionViewGridLayout.m
 	NSCollectionViewCompositionalLayout.m
 
 	NSSharingService.m
 	NSUserInterfaceCompressionOptions.m
+	NSPrivateFunctions.m
 	MacWorkspace.m
 	NSCoder+AppKit.m
 
@@ -666,7 +683,7 @@ generate_sdk_framework(AppKit
     HEADER "include/AppKit"
 )
 
-add_framework(AppKit
+add_separated_framework(AppKit
 	FAT
 	CURRENT_VERSION
 	SOURCES
@@ -704,16 +721,48 @@ add_framework(AppKit
 		DiskArbitration
 )
 
-# Applications bind the NSCollectionLayout* names to AppKit, so AppKit re-exports the framework that defines them.
-reexport(AppKit CollectionViewCore ${CMAKE_BINARY_DIR}/src/external/cocotron/CollectionViewCore/CollectionViewCore)
-reexport(AppKit Foundation ${CMAKE_BINARY_DIR}/src/external/foundation/Foundation)
-reexport(AppKit ApplicationServices ${CMAKE_BINARY_DIR}/src/frameworks/ApplicationServices/ApplicationServices)
-# AppKit re-exports the layout classes too, so that programs built for SDKs that declare them in AppKit bind them
-# with AppKit as the library
-reexport(AppKit CoreAutoLayout ${CMAKE_BINARY_DIR}/src/external/cocotron/CoreAutoLayout/CoreAutoLayout)
-reexport(AppKit UIFoundation ${CMAKE_BINARY_DIR}/src/private-frameworks/UIFoundation/UIFoundation)
+# One AppKit_<arch> library per slice (add_separated_framework), so each slice carries its own re-exports.
+foreach (arch IN LISTS DARLING_ARCHS)
+	# Applications bind the NSCollectionLayout* names to AppKit, so AppKit re-exports the framework that defines them.
+	reexport(AppKit_${arch} CollectionViewCore ${CMAKE_BINARY_DIR}/src/external/cocotron/CollectionViewCore/CollectionViewCore)
+	reexport(AppKit_${arch} Foundation ${CMAKE_BINARY_DIR}/src/external/foundation/Foundation)
+	reexport(AppKit_${arch} ApplicationServices ${CMAKE_BINARY_DIR}/src/frameworks/ApplicationServices/ApplicationServices)
+	# AppKit re-exports the layout classes too, so that programs built for SDKs that declare them in AppKit bind them
+	# with AppKit as the library
+	reexport(AppKit_${arch} CoreAutoLayout ${CMAKE_BINARY_DIR}/src/external/cocotron/CoreAutoLayout/CoreAutoLayout)
+	reexport(AppKit_${arch} UIFoundation ${CMAKE_BINARY_DIR}/src/private-frameworks/UIFoundation/UIFoundation)
+endforeach ()
 
-target_include_directories(AppKit PRIVATE
+# Since macOS 14 the AppKit Swift overlay is part of AppKit.framework, so applications bind symbols such as
+# $s6AppKit17NSApplicationMainys5Int32VAD_SpySpys4Int8VGSgGtF (AppKit.NSApplicationMain) and
+# $sSo7NSSoundC6AppKitE4beepyyFZ to AppKit. AppKit therefore re-exports the overlay,
+# /usr/lib/swift/libswiftAppKit.dylib, which darling-swift builds from source (target swiftAppKit) when a Swift
+# toolchain is available (cmake/swift_toolchain.cmake). The same arrangement as CoreGraphics and CoreText: the
+# overlay links against AppKit, so AppKit re-exports an empty placeholder dylib that carries the overlay's install
+# name, and the Swift dylib install-name map (cmake/swift_dylib_map.cmake) points that install name at the
+# placeholder inside the build. The overlay exists for the 64-bit slices only; without a Swift toolchain AppKit is
+# built without the re-export. The placeholder is an Objective-C file because this directory prefixes every C file with
+# Foundation/Foundation.h (CMAKE_C_FLAGS above), which a plain C file cannot parse.
+if (SWIFT_TOOLCHAIN_FOUND AND BUILD_TARGET_64BIT)
+	set(DYLIB_INSTALL_NAME "/usr/lib/swift/libswiftAppKit.dylib")
+	set(DARLING_LIB_64BIT_ONLY TRUE)
+	add_darling_library(swiftAppKit_placeholder SHARED swift_overlay_placeholder.m)
+	set(DARLING_LIB_64BIT_ONLY FALSE)
+	unset(DYLIB_INSTALL_NAME)
+	target_link_libraries(swiftAppKit_placeholder system)
+	set_target_properties(swiftAppKit_placeholder PROPERTIES
+		LINKER_LANGUAGE C
+		OUTPUT_NAME "swiftAppKit_placeholder")
+	# The overlay has every 64-bit slice
+	foreach (arch IN LISTS DARLING_ARCHS_64BIT)
+		reexport(AppKit_${arch} swiftAppKit_placeholder
+			"${CMAKE_CURRENT_BINARY_DIR}/libswiftAppKit_placeholder.dylib")
+	endforeach ()
+elseif (NOT SWIFT_TOOLCHAIN_FOUND)
+	message(STATUS "AppKit: no Swift toolchain, so no Swift overlay to re-export")
+endif ()
+
+target_include_directories(AppKit_obj PRIVATE
 	private-include
 	# NSLayoutConstraintInternal.h, the view-facing SPI of CoreAutoLayout's constraint class
 	${CMAKE_CURRENT_SOURCE_DIR}/../CoreAutoLayout

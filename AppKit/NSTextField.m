@@ -33,6 +33,10 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 #import "NSViewLayoutInternal.h"
 #import <AppKit/NSLinkedOnOrAfter.h>
 
+@interface NSTextView (TypingAttributesPrivate)
+- (void) _updateTypingAttributes;
+@end
+
 @interface NSTextFieldCell (Private)
 
 - (CGFloat) _fontSize;
@@ -492,6 +496,8 @@ NS_EXTRA_DEALLOC(NSTextField)
 }
 
 - (void) validateEditing {
+    if (NS_EXTRA(NSTextField, self)->_suppressesEditorFlush)
+        return;
     if (NS_EXTRA(NSControl, self)->_currentEditor) {
         NSString *string = [NS_EXTRA(NSControl, self)->_currentEditor string];
         BOOL acceptsString = YES;
@@ -521,9 +527,9 @@ NS_EXTRA_DEALLOC(NSTextField)
                 if ([NS_EXTRA(NSControl, self)->_currentEditor isKindOfClass: [NSTextView class]]) {
                     NSTextView *textview = (NSTextView *) NS_EXTRA(NSControl, self)->_currentEditor;
                     NSAttributedString *text = [textview textStorage];
-                    NSAttributedString *string = [[[NSAttributedString alloc]
+                    NSAttributedString *attrStr = [[[NSAttributedString alloc]
                             initWithAttributedString: text] autorelease];
-                    [[self selectedCell] setAttributedStringValue: string];
+                    [[self selectedCell] setAttributedStringValue: attrStr];
                 } else {
                     [[self selectedCell] setStringValue: string];
                 }
@@ -657,33 +663,140 @@ NS_EXTRA_DEALLOC(NSTextField)
     [NS_EXTRA(NSControl, self)->_currentEditor setSelectable: [self isSelectable]];
 }
 
-- (void) setStringValue: (NSString *) value {
-    if (!NS_EXTRA(NSControl, self)->_currentEditor)
-        [super setStringValue: value];
-    else {
-        NSRange selectedRange = [NS_EXTRA(NSControl, self)->_currentEditor selectedRange];
-        BOOL isEntireString =
-                NSEqualRanges(selectedRange,
-                              NSMakeRange(0, [[NS_EXTRA(NSControl, self)->_currentEditor string] length]));
-
-        [super setStringValue: value];
-        [NS_EXTRA(NSControl, self)->_currentEditor setString: [self stringValue]];
-        NSRange entireString = NSMakeRange(0, [[NS_EXTRA(NSControl, self)->_currentEditor string] length]);
-
-        if (isEntireString) {
-            // NSTextField will re-select entire string on a setString: if the
-            // previous value is completely selected
-            [NS_EXTRA(NSControl, self)->_currentEditor setSelectedRange: entireString];
-        } else {
-            // otherwise it will re-select what it can
-            selectedRange = NSIntersectionRange(selectedRange, entireString);
-
-            if (selectedRange.length == 0) // 0 on intersection is undefined
-                                           // location, so we have to set it
-                selectedRange.location = 0;
-            [NS_EXTRA(NSControl, self)->_currentEditor setSelectedRange: entireString];
-        }
+// Gives every run of text that has no value for the attribute the value.
+static void addAttributeWhereMissing(NSMutableAttributedString *text, NSString *name, id value) {
+    NSUInteger index = 0;
+    while (index < [text length]) {
+        NSRange run = NSMakeRange(0, 0);
+        if ([text attribute: name atIndex: index effectiveRange: &run] == nil)
+            [text addAttribute: name value: value range: run];
+        if (run.length == 0)
+            break;
+        index = NSMaxRange(run);
     }
+}
+
+// What the field editor shows for the cell's value: the formatter's editing string, else the string value
+// (as -[NSCell setUpFieldEditorAttributes:] does).
+- (NSString *) _editorStringForCellValue {
+    NSCell *cell = [self selectedCell];
+    NSString *editing = nil;
+    if ([cell formatter] != nil)
+        editing = [[cell formatter] editingStringForObjectValue: [cell objectValue]];
+    return editing ?: [cell stringValue];
+}
+
+// Shows the cell's value in the field editor, with the field's alignment, line break mode, font and color.
+- (void) _syncCurrentEditorSelectingEntireString: (BOOL) isEntireString previousRange: (NSRange) selectedRange {
+    NSText *editor = NS_EXTRA(NSControl, self)->_currentEditor;
+    if (editor == nil)
+        return;
+    id value = [[self selectedCell] objectValue];
+    NSAttributedString *attrValue =
+            [value isKindOfClass: [NSAttributedString class]] && [value length] > 0 ? value : nil;
+    if ([editor isKindOfClass: [NSTextView class]]) {
+        NSMutableParagraphStyle *paraStyle = [[[NSParagraphStyle defaultParagraphStyle] mutableCopy] autorelease];
+        [paraStyle setAlignment: [self alignment]];
+        [paraStyle setLineBreakMode: [self lineBreakMode]];
+        NSFont *defaultFont = [self font] ?: [editor font];
+        NSMutableAttributedString *text;
+        if (attrValue != nil) {
+            text = [[attrValue mutableCopy] autorelease];
+            if (defaultFont != nil)
+                addAttributeWhereMissing(text, NSFontAttributeName, defaultFont);
+            addAttributeWhereMissing(text, NSParagraphStyleAttributeName, paraStyle);
+        } else {
+            NSMutableDictionary *attrs =
+                    [NSMutableDictionary dictionaryWithObject: paraStyle forKey: NSParagraphStyleAttributeName];
+            if (defaultFont != nil)
+                [attrs setObject: defaultFont forKey: NSFontAttributeName];
+            NSColor *color = [self textColor] ?: [editor textColor];
+            if (color != nil)
+                [attrs setObject: color forKey: NSForegroundColorAttributeName];
+            text = [[[NSMutableAttributedString alloc] initWithString: [self _editorStringForCellValue]
+                                                           attributes: attrs] autorelease];
+        }
+        [[(NSTextView *) editor textStorage] setAttributedString: text];
+    } else {
+        [editor setString: [self _editorStringForCellValue]];
+    }
+
+    NSRange entireString = NSMakeRange(0, [[editor string] length]);
+    if (isEntireString) {
+        // NSTextField will re-select entire string on a setString: if the
+        // previous value is completely selected
+        [editor setSelectedRange: entireString];
+    } else {
+        // otherwise it will re-select what it can
+        if (selectedRange.location > entireString.length)
+            selectedRange = NSMakeRange(entireString.length, 0);
+        else if (NSMaxRange(selectedRange) > entireString.length)
+            selectedRange.length = entireString.length - selectedRange.location;
+        [editor setSelectedRange: selectedRange];
+    }
+    if ([editor isKindOfClass: [NSTextView class]])
+        [(NSTextView *) editor _updateTypingAttributes];
+    [self invalidateIntrinsicContentSize];
+    [self setNeedsDisplay: YES];
+}
+
+// Stores a new value in the cell and shows it in the active field editor without ending editing (NSControl's
+// setters abort editing first). Does nothing and returns NO when there is no editor, and the caller takes the
+// NSControl path. -validateEditing is off while the cell is set: the cell's KVO old-value read goes through
+// -[NSActionCell objectValue], which would flush the editor's previous text into the cell before the new
+// value is stored and write it over the new value.
+- (BOOL) _storeValueKeepingEditor: (void (^)(NSCell *cell)) store {
+    NSText *editor = NS_EXTRA(NSControl, self)->_currentEditor;
+    if (editor == nil)
+        return NO;
+    NSRange selectedRange = [editor selectedRange];
+    BOOL isEntireString = NSEqualRanges(selectedRange, NSMakeRange(0, [[editor string] length]));
+    BOOL wasSuppressing = NS_EXTRA(NSTextField, self)->_suppressesEditorFlush;
+    NS_EXTRA(NSTextField, self)->_suppressesEditorFlush = YES;
+    @try {
+        store([self selectedCell]);
+        [self _syncCurrentEditorSelectingEntireString: isEntireString previousRange: selectedRange];
+    } @finally {
+        NS_EXTRA(NSTextField, self)->_suppressesEditorFlush = wasSuppressing;
+    }
+    return YES;
+}
+
+// The value setters keep an active field editor and show the new value in it. The -take...ValueFrom: methods
+// stay NSControl's and end editing first.
+- (void) setObjectValue: (id<NSCopying>) object {
+    if (![self _storeValueKeepingEditor: ^(NSCell *cell) { [cell setObjectValue: object]; }])
+        [super setObjectValue: object];
+}
+
+- (void) setStringValue: (NSString *) value {
+    if (![self _storeValueKeepingEditor: ^(NSCell *cell) { [cell setStringValue: value]; }])
+        [super setStringValue: value];
+}
+
+- (void) setAttributedStringValue: (NSAttributedString *) value {
+    if (![self _storeValueKeepingEditor: ^(NSCell *cell) { [cell setAttributedStringValue: value]; }])
+        [super setAttributedStringValue: value];
+}
+
+- (void) setIntValue: (int) value {
+    if (![self _storeValueKeepingEditor: ^(NSCell *cell) { [cell setIntValue: value]; }])
+        [super setIntValue: value];
+}
+
+- (void) setFloatValue: (float) value {
+    if (![self _storeValueKeepingEditor: ^(NSCell *cell) { [cell setFloatValue: value]; }])
+        [super setFloatValue: value];
+}
+
+- (void) setDoubleValue: (double) value {
+    if (![self _storeValueKeepingEditor: ^(NSCell *cell) { [cell setDoubleValue: value]; }])
+        [super setDoubleValue: value];
+}
+
+- (void) setIntegerValue: (NSInteger) value {
+    if (![self _storeValueKeepingEditor: ^(NSCell *cell) { [cell setIntegerValue: value]; }])
+        [super setIntegerValue: value];
 }
 
 - (void) setFont: (NSFont *) font {

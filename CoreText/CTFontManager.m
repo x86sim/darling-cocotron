@@ -9,16 +9,34 @@ const CFStringRef kCTFontManagerErrorDomain = CFSTR("com.apple.CoreText.CTFontMa
 const CFStringRef kCTFontManagerErrorFontURLsKey = CFSTR("CTFontManagerErrorFontURLs");
 const CFStringRef kCTFontManagerRegisteredFontsChangedNotification = CFSTR("CTFontManagerFontChangedNotification");
 
+// The registration lasts for the process. A font that was not made from font data (CGFontCreateWithDataProvider)
+// has no data to register: kCTFontManagerErrorInvalidFontData. UNVERIFIED against macOS: the code for that case.
 bool CTFontManagerRegisterGraphicsFont(CGFontRef font, CFErrorRef* error)
 {
-    printf("STUB %s\n", __PRETTY_FUNCTION__);
-    return nil;
+    O2FontRegistrationResult result = O2FontRegisterGraphicsFont((O2FontRef) font);
+    if (result == O2FontRegistrationSucceeded) {
+        if (error != NULL)
+            *error = NULL;
+        return true;
+    }
+    if (error != NULL) {
+        CFIndex code = result == O2FontRegistrationAlreadyRegistered ? kCTFontManagerErrorAlreadyRegistered
+                                                                     : kCTFontManagerErrorInvalidFontData;
+        *error = CFErrorCreate(kCFAllocatorDefault, kCTFontManagerErrorDomain, code, NULL);
+    }
+    return false;
 }
 
 bool CTFontManagerUnregisterGraphicsFont(CGFontRef font, CFErrorRef *error)
 {
-    printf("STUB %s\n", __PRETTY_FUNCTION__);
-    return nil;
+    if (O2FontUnregisterGraphicsFont((O2FontRef) font) == O2FontRegistrationSucceeded) {
+        if (error != NULL)
+            *error = NULL;
+        return true;
+    }
+    if (error != NULL)
+        *error = CFErrorCreate(kCFAllocatorDefault, kCTFontManagerErrorDomain, kCTFontManagerErrorNotRegistered, NULL);
+    return false;
 }
 
 CFArrayRef CTFontManagerCopyAvailableFontFamilyNames(void)
@@ -79,6 +97,51 @@ void CTFontManagerRegisterFontURLs(CFArrayRef fontURLs, CTFontManagerScope scope
         CFErrorRef error = NULL;
         if (!CTFontManagerRegisterFontsForURL((CFURLRef) CFArrayGetValueAtIndex(fontURLs, i), scope, &error)
                 && error != NULL) {
+            [errors addObject: (id) error];
+            CFRelease(error);
+        }
+    }
+    if (registrationHandler != NULL)
+        registrationHandler((CFArrayRef) errors, true);
+}
+
+// Registers the fonts that the descriptors name, as CTFontManagerRegisterFontURLs does for files: a descriptor
+// that carries font data (CTFontManagerCreateFontDescriptorsFromData) registers that face, one that has only a
+// file URL registers the file. The handler is called once, before the function returns, with the errors, one for
+// each descriptor that could not be registered, and done set.
+void CTFontManagerRegisterFontDescriptors(CFArrayRef fontDescriptors, CTFontManagerScope scope, bool enabled,
+                                          bool (^registrationHandler)(CFArrayRef errors, bool done))
+{
+    NSMutableArray *errors = [NSMutableArray array];
+    CFIndex count = fontDescriptors != NULL ? CFArrayGetCount(fontDescriptors) : 0;
+    for (CFIndex i = 0; i < count; i++) {
+        CTFontDescriptorRef descriptor = (CTFontDescriptorRef) CFArrayGetValueAtIndex(fontDescriptors, i);
+        CFErrorRef error = NULL;
+        bool registered = false;
+        CFDataRef data = KTFontDescriptorGetFontData(descriptor);
+        if (data != NULL) {
+            CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
+            CGFontRef font = provider == NULL ? NULL
+                : (CGFontRef) O2FontCreateWithDataProviderAndFaceIndex((O2DataProviderRef) provider,
+                                                                      KTFontDescriptorGetFaceIndex(descriptor));
+            CGDataProviderRelease(provider);
+            if (font != NULL) {
+                registered = CTFontManagerRegisterGraphicsFont(font, &error);
+                // The registry keeps what it needs: it holds the font, which holds the data.
+                CGFontRelease(font);
+            }
+        } else {
+            CFTypeRef url = CTFontDescriptorCopyAttribute(descriptor, kCTFontURLAttribute);
+            if (url != NULL) {
+                if ([(id) url isKindOfClass: [NSURL class]])
+                    registered = CTFontManagerRegisterFontsForURL((CFURLRef) url, scope, &error);
+                CFRelease(url);
+            }
+        }
+        if (!registered) {
+            if (error == NULL)
+                error = CFErrorCreate(kCFAllocatorDefault, kCTFontManagerErrorDomain,
+                                      kCTFontManagerErrorInvalidFontData, NULL);
             [errors addObject: (id) error];
             CFRelease(error);
         }
@@ -212,4 +275,33 @@ bool CTFontManagerIsSupportedFont(CFURLRef fontURL)
     if (![[attributes fileType] isEqualToString: NSFileTypeRegular])
         return false;
     return [attributes fileSize] >= 4;
+}
+
+// Documented functions (macOS 10.6) that Font Book imports. Not probed or not reproducible without a registry of
+// the installed font files, so each prints its name and aborts instead of answering with an invented value.
+static void notImplemented(const char *name)
+{
+    fprintf(stderr, "CoreText: %s is not implemented\n", name);
+    abort();
+}
+
+CTFontManagerScope CTFontManagerGetScopeForURL(CFURLRef fontURL)
+{
+    notImplemented(__func__);
+    return kCTFontManagerScopeNone;
+}
+
+void CTFontManagerEnableFontDescriptors(CFArrayRef descriptors, bool enable)
+{
+    notImplemented(__func__);
+}
+
+// GUESS (rung 6): no public header or documentation gives the signature of CTFontManagerEnableSystemVisibleFonts, and the name
+// is all that is known (Notes imports it and calls it while launching). Cocotron CoreText has no set of installed fonts that
+// are hidden from a process, so every font is already visible and the request has nothing to do. It returns 0 (false, or NULL
+// if the real result is a pointer or error object): a caller that releases or dereferences a result stops at NULL, not at 1,
+// and Notes launches past this call with either value (tried both), so nothing needs "true".
+bool CTFontManagerEnableSystemVisibleFonts(void)
+{
+    return false;
 }

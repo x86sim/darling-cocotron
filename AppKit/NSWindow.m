@@ -51,11 +51,13 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 #import <AppKit/NSTrackingArea.h>
 #import <AppKit/NSView.h>
 #import <AppKit/NSWindow-Private.h>
+#import <Onyx2D/O2Context.h>
 #import <AppKit/NSViewController-Private.h>
 #import <AppKit/NSLinkedOnOrAfter.h>
 #import <AppKit/NSWindow.h>
 #import <AppKit/NSWindowTabGroup+Private.h>
 #import "DarlingLayout.h"
+#import "NSDisplayLinkInternal.h"
 #import "DarlingWindowPresentation.h"
 #import <AppKit/NSWindowAnimationContext.h>
 #import <ApplicationServices/ApplicationServices.h>
@@ -522,6 +524,11 @@ static void runPendingSourcesDuringDrag(NSTimeInterval budget) {
 
 @interface NSApplication (DarlingTerminateCheck)
 - (void) _windowWasOrderedOut: (NSWindow *) window;
+@end
+
+// What a window that has rounded corners of its own (a menu window) answers.
+@protocol NSWindowShapedCorners
+- (CGFloat) _shapedCornerRadius;
 @end
 
 @implementation NSWindow
@@ -2388,6 +2395,15 @@ static NSArray *onScreenWindowDescriptions(void) {
     return mostScreen;
 }
 
+// A display link that calls back only while the window is visible on a screen, at that screen's refresh rate.
+- (CADisplayLink *) displayLinkWithTarget: (id) target selector: (SEL) selector {
+    _NSDisplayLinkTarget *proxy = [[_NSDisplayLinkTarget alloc] initWithOwner: self target: target selector: selector];
+    CADisplayLink *link = [proxy displayLink];
+
+    [proxy release];
+    return link;
+}
+
 - (NSScreen *) deepestScreen {
     NSUnimplementedMethod();
     return 0;
@@ -3050,8 +3066,28 @@ static NSRect constrainRectToScreen(NSRect rect, NSScreen *screen) {
 }
 
 - (void) recalculateKeyViewLoop {
-    // _needsKeyViewLoop = YES;
-    // This should be deferred.
+    // A scheduled recalculation is this one: it is done once.
+    if (NS_EXTRA(NSWindow, self)->_keyViewLoopPending)
+        [self _flushKeyViewLoop];
+    else
+        [self recalculateKeyViewLoopIfNeeded];
+}
+
+// A view that joins the window asks for a new loop; every view of a subtree that joins asks, and a table adds the cell views of
+// every scroll step this way, so the loop is built once, when the run loop is next idle or a view of the loop is asked for its
+// neighbour (-[NSView nextKeyView]).
+- (void) _scheduleKeyViewLoopRecalculation {
+    if (NS_EXTRA(NSWindow, self)->_keyViewLoopPending)
+        return;
+    NS_EXTRA(NSWindow, self)->_keyViewLoopPending = YES;
+    [self performSelector: @selector(_flushKeyViewLoop) withObject: nil afterDelay: 0 inModes: @[ NSRunLoopCommonModes ]];
+}
+
+- (void) _flushKeyViewLoop {
+    if (!NS_EXTRA(NSWindow, self)->_keyViewLoopPending)
+        return;
+    NS_EXTRA(NSWindow, self)->_keyViewLoopPending = NO;
+    [NSObject cancelPreviousPerformRequestsWithTarget: self selector: @selector(_flushKeyViewLoop) object: nil];
     [self recalculateKeyViewLoopIfNeeded];
 }
 
@@ -3223,7 +3259,8 @@ static NSRect constrainRectToScreen(NSRect rect, NSScreen *screen) {
 /* Resizes the window to the size its content view's constraints ask for. The window resists
    resizing at NSLayoutPriorityWindowSizeStayPut, so constraints of a higher priority (including
    required ones) win, even over the minimum and maximum content sizes. The top left corner stays
-   where it is. Nothing is done when no layout input changed since the last fit. */
+   where it is. Nothing is done when no layout input changed since the last fit, nor when all that changed
+   is an intrinsic size that was invalidated and is the same when read again. */
 - (void) _fitContentSizeToConstraints {
     if (_contentView == nil || [self isMiniaturized])
         return;
@@ -3231,6 +3268,8 @@ static NSRect constrainRectToScreen(NSRect rect, NSScreen *screen) {
         return;
 
     [self updateConstraintsIfNeeded];
+    if (!DarlingLayoutPassNeeded(_contentView, DarlingLayoutKindWindowFit))
+        return;
 
     uint64_t generation = DarlingLayoutGeneration();
     NSRect content = [self contentRectForFrameRect: _frame];
@@ -3641,6 +3680,30 @@ static NSRect constrainRectToScreen(NSRect rect, NSScreen *screen) {
         NS_EXTRA(NSWindow, self)->_mouseDownViews = [[NSMutableDictionary alloc] init];
     }
     NS_EXTRA(NSWindow, self)->_mouseDownViews[key] = view;
+}
+
+// Makes the view the one that the rest of the press of the event's button (drags and the release) goes to. SwiftUI's
+// hosting view calls it once its gesture recognizer has taken a press, so that the following events find the view.
+// Only a press or a drag latches: the release of a press has already taken its view away, and a view latched by a release
+// would stay latched until the next press (the signature is the one macOS 26.7.3 has, v@:@@; its event routing could not be
+// observed with synthesized events there, so what a release does is Darling's choice).
+- (void) _latchView: (NSView *) view forEvent: (NSEvent *) event {
+    switch ([event type]) {
+    case NSEventTypeLeftMouseDown:
+    case NSEventTypeLeftMouseDragged:
+        [self _setMouseDownView: view forButton: 0];
+        break;
+    case NSEventTypeRightMouseDown:
+    case NSEventTypeRightMouseDragged:
+        [self _setMouseDownView: view forButton: 1];
+        break;
+    case NSEventTypeOtherMouseDown:
+    case NSEventTypeOtherMouseDragged:
+        [self _setMouseDownView: view forButton: [self _otherButtonOfEvent: event]];
+        break;
+    default:
+        break;
+    }
 }
 
 - (NSView *) _mouseDownViewForButton: (NSInteger) button {
@@ -4952,7 +5015,7 @@ static const NSTimeInterval FullScreenConfirmationTimeout = 3.0;
     [[sheet platformWindow] sheetOrderOutToFrame: sheetFrame];
     [sheet _updateOcclusionState];
     [NSViewController _didPerformAppearanceTransitions: sheetAppearance];
-    [(NSThemeFrame *) [sheet _backgroundView] setWindowBorderType: NSNoBorder];
+    [(NSThemeFrame *) [sheet _backgroundView] setWindowBorderType: (NSWindowBorderType)NSNoBorder];
 
     [NS_EXTRA(NSWindow, self)->_sheetContext release];
     NS_EXTRA(NSWindow, self)->_sheetContext = nil;
@@ -5591,6 +5654,60 @@ static const NSTimeInterval FullScreenConfirmationTimeout = 3.0;
     if (source != self && source != NSApp && source != nil)
         return [source effectiveAppearance];
     return [NSApp effectiveAppearance];
+}
+
+// QUIRK: a borderless window with a shadow has an edge line, one device pixel wide, just outside its bounds, as part of
+// its shadow: on macOS 10.14.4 black at about 29% opacity in the light appearance and 94 to 99% in the dark one (a
+// menu window in the dark appearance 94%, a plain borderless window 99%), over a shadow that fades out beyond it.
+// Over white that composites to grey 185 (light) and 19 (dark) on the screen. Without a window server shadow the line
+// is what tells such a window from what is behind it. Not documented. Evidence: window images
+// (CGWindowListCreateImage) and screen images of borderless windows over uniform backgrounds on 10.14.4 (tier 2,
+// black-box); a borderless window without a shadow has no line, and the line does not depend on the window level. The
+// window cannot draw outside itself and cannot count on a compositor for translucency, so the line is drawn over the
+// outermost pixels in the opaque colour it has over white. The corners follow -_shapedCornerRadius, if the window
+// has one. The window's appearance decides light or dark. The shadow of a window that is not opaque follows the
+// alpha of its content (checked with a filled circle on a clear background: no rectangular edge), so such a window
+// gets the line only where its outline is known, which is when it has a corner radius of its own (a menu window).
+// Test: appkit-menu-border.m (test_quirk_window_shadow_edge)
+// Every pixel the line touches is the opaque line colour or untouched, so drawing it again on the same backing changes
+// nothing: the sides are pixel-aligned rectangles and the corners are quarter arcs without antialiasing.
+- (void) _drawShadowEdgeIntoContext: (O2ContextRef) context size: (CGSize) size scale: (CGFloat) scale {
+    NSAppearanceName name = [[self effectiveAppearance]
+        bestMatchFromAppearancesWithNames: [NSArray arrayWithObjects: NSAppearanceNameAqua, NSAppearanceNameDarkAqua, nil]];
+    O2Float gray = [name isEqualToString: NSAppearanceNameDarkAqua] ? 19.0f / 255 : 185.0f / 255;
+    CGFloat width = size.width, height = size.height;
+    CGFloat radius = [self respondsToSelector: @selector(_shapedCornerRadius)]
+                             ? [(id<NSWindowShapedCorners>) self _shapedCornerRadius]
+                             : 0;
+    CGFloat line = 1.0 / (scale > 0 ? scale : 1);
+    CGFloat inset = line / 2;
+
+    BOOL knownOutline = [self isOpaque] || [self respondsToSelector: @selector(_shapedCornerRadius)];
+
+    if (context == nil || !knownOutline || width < 2 * radius + 2 || height < 2 * radius + 2)
+        return;
+    O2ContextSaveGState(context);
+    O2ContextSetRGBFillColor(context, gray, gray, gray, 1.0);
+    O2ContextSetRGBStrokeColor(context, gray, gray, gray, 1.0);
+    O2ContextSetShouldAntialias(context, NO);
+    O2ContextFillRect(context, O2RectMake(radius, 0, width - 2 * radius, line));
+    O2ContextFillRect(context, O2RectMake(radius, height - line, width - 2 * radius, line));
+    O2ContextFillRect(context, O2RectMake(0, radius, line, height - 2 * radius));
+    O2ContextFillRect(context, O2RectMake(width - line, radius, line, height - 2 * radius));
+    if (radius > 0) {
+        O2ContextSetLineWidth(context, line);
+        O2ContextBeginPath(context);
+        O2ContextMoveToPoint(context, inset, inset + radius);
+        O2ContextAddArcToPoint(context, inset, inset, inset + radius, inset, radius);
+        O2ContextMoveToPoint(context, width - inset - radius, inset);
+        O2ContextAddArcToPoint(context, width - inset, inset, width - inset, inset + radius, radius);
+        O2ContextMoveToPoint(context, width - inset, height - inset - radius);
+        O2ContextAddArcToPoint(context, width - inset, height - inset, width - inset - radius, height - inset, radius);
+        O2ContextMoveToPoint(context, inset + radius, height - inset);
+        O2ContextAddArcToPoint(context, inset, height - inset, inset, height - inset - radius, radius);
+        O2ContextStrokePath(context);
+    }
+    O2ContextRestoreGState(context);
 }
 
 - (NSObject<NSAppearanceCustomization> *) appearanceSource {
