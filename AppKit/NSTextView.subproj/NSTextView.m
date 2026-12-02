@@ -555,6 +555,18 @@ static NSTextView *s_targetTextView = nil;
     return NSMakePoint(NS_EXTRA(NSTextView, self)->_textContainerInset.width, NS_EXTRA(NSTextView, self)->_textContainerInset.height);
 }
 
+// Private: the shared cache's text code sends it when the find bar or text finder client may have changed. There is no
+// text finder client here, so there is no state to update and nothing is returned: deliberately a no-op, like the other
+// private AppKit selectors Darling answers for guest apps. Signature and purpose are a GUESS from the name (rung 6).
+- (void) _updateTextFinder {
+}
+
+// Private: the shared cache's text code sends it before the string changes, so a find client could prepare. There is
+// no text finder client here, so there is no state the method could act on and nothing is returned: deliberately a
+// no-op, as _updateTextFinder. Signature and purpose are a GUESS from the name (rung 6).
+- (void) _informTextFinderStringWillChange {
+}
+
 - (NSLayoutManager *) layoutManager {
     return [NS_EXTRA(NSTextView, self)->_textContainer layoutManager];
 }
@@ -1332,6 +1344,14 @@ static NSTextView *s_targetTextView = nil;
                 forPartialWordRange: NS_EXTRA(NSTextView, self)->_rangeForUserCompletion
                            movement: NSCancelTextMovement
                             isFinal: YES];
+        return;
+    }
+    [[self nextResponder] doCommandBySelector: _cmd];
+}
+
+- (void) cancelOperation: sender {
+    if (NS_EXTRA(NSTextView, self)->_rangeForUserCompletion.location != NSNotFound) {
+        [self cancel: sender];
         return;
     }
     [[self nextResponder] doCommandBySelector: _cmd];
@@ -2606,12 +2626,13 @@ typedef NS_ENUM(NSInteger, NSTextViewKillKind) {
                 [[[NSParagraphStyle defaultParagraphStyle] mutableCopy]
                         autorelease];
         [style setAlignment: NS_EXTRA(NSTextView, self)->_textAlignment];
-        NSDictionary *attributes = [NSDictionary
-                dictionaryWithObjectsAndKeys: NS_EXTRA(NSTextView, self)->_font, NSFontAttributeName, style,
-                                              NSParagraphStyleAttributeName,
-                                              nil];
-        if (attributes &&
-            [attributes isEqualToDictionary: [self typingAttributes]] == NO) {
+        NSFont *font = NS_EXTRA(NSTextView, self)->_font ?: [NSFont userFontOfSize: 0];
+        NSMutableDictionary *attributes =
+                [NSMutableDictionary dictionaryWithObject: style
+                                                   forKey: NSParagraphStyleAttributeName];
+        if (font != nil)
+            [attributes setObject: font forKey: NSFontAttributeName];
+        if ([attributes isEqualToDictionary: [self typingAttributes]] == NO) {
             [self setTypingAttributes: attributes];
         }
         return;
@@ -2655,8 +2676,11 @@ typedef NS_ENUM(NSInteger, NSTextViewKillKind) {
 - (NSDictionary *) _stringAttributes {
     NSMutableDictionary *result = [NSMutableDictionary dictionary];
 
-    [result setObject: NS_EXTRA(NSTextView, self)->_font forKey: NSFontAttributeName];
-    [result setObject: NS_EXTRA(NSTextView, self)->_textColor forKey: NSForegroundColorAttributeName];
+    NSFont *font = NS_EXTRA(NSTextView, self)->_font ?: [NSFont userFontOfSize: 0];
+    if (font != nil)
+        [result setObject: font forKey: NSFontAttributeName];
+    if (NS_EXTRA(NSTextView, self)->_textColor != nil)
+        [result setObject: NS_EXTRA(NSTextView, self)->_textColor forKey: NSForegroundColorAttributeName];
     return result;
 }
 
@@ -2908,9 +2932,11 @@ typedef NS_ENUM(NSInteger, NSTextViewKillKind) {
     [font retain];
     [NS_EXTRA(NSTextView, self)->_font release];
     NS_EXTRA(NSTextView, self)->_font = font;
-    [self _addAttribute: NSFontAttributeName
-                  value: NS_EXTRA(NSTextView, self)->_font
-                  range: NSMakeRange(0, [[self textStorage] length])];
+    NSRange allRange = NSMakeRange(0, [[self textStorage] length]);
+    if (NS_EXTRA(NSTextView, self)->_font != nil)
+        [self _addAttribute: NSFontAttributeName value: NS_EXTRA(NSTextView, self)->_font range: allRange];
+    else
+        [self _removeAttribute: NSFontAttributeName range: allRange];
     [self _updateTypingAttributes];
 }
 
@@ -2920,7 +2946,10 @@ typedef NS_ENUM(NSInteger, NSTextViewKillKind) {
         [NS_EXTRA(NSTextView, self)->_font release];
         NS_EXTRA(NSTextView, self)->_font = font;
     }
-    [self _addAttribute: NSFontAttributeName value: font range: range];
+    if (font != nil)
+        [self _addAttribute: NSFontAttributeName value: font range: range];
+    else
+        [self _removeAttribute: NSFontAttributeName range: range];
     [self _updateTypingAttributes];
 }
 
@@ -3591,7 +3620,8 @@ typedef NS_ENUM(NSInteger, NSTextViewKillKind) {
             selector != @selector(moveUp:) &&
             selector != @selector(insertTab:) &&
             selector != @selector(insertNewline:) &&
-            selector != @selector(cancel:))
+            selector != @selector(cancel:) &&
+            selector != @selector(cancelOperation:))
             [self insertCompletion:
                             [NS_EXTRA(NSTextView, self)->_userCompletions
                                     objectAtIndex: NS_EXTRA(NSTextView, self)->_userCompletionSelectedItem]
@@ -4252,7 +4282,7 @@ typedef NS_ENUM(NSInteger, NSTextViewKillKind) {
 
         NSArray *checking = [checker checkString: string
                                            range: invalidatedRange
-                                           types: NSTextCheckingTypeSpelling
+                                           types: (NSTextCheckingTypes)NSTextCheckingTypeSpelling
                                          options: nil
                           inSpellDocumentWithTag: [self spellCheckerDocumentTag]
                                      orthography: NULL
@@ -4301,7 +4331,7 @@ typedef NS_ENUM(NSInteger, NSTextViewKillKind) {
     NSSpellChecker *checker = [NSSpellChecker sharedSpellChecker];
     NSArray *checking = [checker checkString: string
                                        range: range
-                                       types: NSTextCheckingTypeSpelling
+                                       types: (NSTextCheckingTypes)NSTextCheckingTypeSpelling
                                      options: nil
                       inSpellDocumentWithTag: [self spellCheckerDocumentTag]
                                  orthography: NULL
@@ -5098,6 +5128,16 @@ enum {
 
 - (void) setUsesRolloverButtonForSelection: (BOOL) value {
     NS_EXTRA(NSTextView, self)->_usesRolloverButtonDisabled = !value;
+}
+
+// The default is NSWritingToolsBehaviorDefault, also for a field editor (observed black-box on macOS 26.7.3, tier 2; probe
+// cr1201c/probe1.m "tv"); the setter stores the value and nothing acts on it. Test: appkit-textview-writing-tools-behavior.
+- (NSWritingToolsBehavior) writingToolsBehavior {
+    return NS_EXTRA(NSTextView, self)->_writingToolsBehavior;
+}
+
+- (void) setWritingToolsBehavior: (NSWritingToolsBehavior) behavior {
+    NS_EXTRA(NSTextView, self)->_writingToolsBehavior = behavior;
 }
 
 // Stored only: there is no Touch Bar.

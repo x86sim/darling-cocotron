@@ -45,7 +45,7 @@ typedef NS_OPTIONS(NSUInteger, NSViewControllerTransitionOptions) {
 - (null_unspecified NSString *) nibName;
 - (nullable NSBundle *) nibBundle;
 
-@property (retain, nonnull) NSView *view;
+@property (retain, null_resettable) NSView *view;
 @property(copy) NSArray<__kindof NSViewController *> *childViewControllers;
 @property(nullable, readonly) NSViewController *parentViewController;
 
@@ -82,6 +82,10 @@ typedef NS_OPTIONS(NSUInteger, NSViewControllerTransitionOptions) {
 - (void) viewDidAppear;
 - (void) viewWillDisappear;
 - (void) viewDidDisappear;
+
+// Override point for the controller's constraints; does nothing by default. Nothing here sends it: a subclass or its
+// owner calls it.
+- (void) updateViewConstraints API_AVAILABLE(macos(10.10));
 
 - (void) discardEditing;
 

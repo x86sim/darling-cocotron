@@ -56,6 +56,21 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
     return [NSSliderCell class];
 }
 
+// Documented as a continuous horizontal slider with the given range, value, target and action.
+// GUESS (not in the public documentation, not observed): the initial frame. A slider has no intrinsic length
+// (see -intrinsicContentSize), so a caller that does not constrain the width needs one; 96 x 15 is the size
+// Interface Builder gives a new horizontal slider.
++ (instancetype) sliderWithValue: (double) value minValue: (double) minValue maxValue: (double) maxValue target: (id) target action: (SEL) action {
+    NSSlider *slider = [[[self alloc] initWithFrame: NSMakeRect(0, 0, 96, 15)] autorelease];
+    [slider setMinValue: minValue];
+    [slider setMaxValue: maxValue];
+    [slider setDoubleValue: value];
+    [slider setTarget: target];
+    [slider setAction: action];
+    [slider setContinuous: YES];
+    return slider;
+}
+
 - initWithFrame: (NSRect) frame {
     if ((self = [super initWithFrame: frame]) == nil)
         return nil;
@@ -99,6 +114,17 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
     CGFloat t2 = thickness[vertical && t ? t + 2 : t][z];
 
     return vertical ? NSMakeSize(t2, NSViewNoIntrinsicMetric) : NSMakeSize(NSViewNoIntrinsicMetric, t2);
+}
+
+// A slider is the same size whatever its value, unless a subclass works out its own size or its cell is not
+// a slider cell (the size then comes from the cell, which may follow the value). The intrinsic size is read through
+// the method's implementation, so a category or swizzle that replaces -[NSSlider intrinsicContentSize] itself is
+// not noticed; such a replacement has to invalidate the size on its own.
+- (BOOL) _intrinsicContentSizeDependsOnValue {
+    if (![[self selectedCell] isKindOfClass: [NSSliderCell class]])
+        return YES;
+    return [self methodForSelector: @selector(intrinsicContentSize)] !=
+           [NSSlider instanceMethodForSelector: @selector(intrinsicContentSize)];
 }
 
 - (double) minValue {

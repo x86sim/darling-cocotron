@@ -32,6 +32,7 @@
 #import <Onyx2D/O2DataProvider.h>
 #import <Onyx2D/O2Exceptions.h>
 #import <Onyx2D/O2Image.h>
+#import <Onyx2D/O2ImageSource_JPEG.h>
 #import <Onyx2D/O2Surface.h>
 
 @implementation O2Image
@@ -427,13 +428,23 @@ ONYX2D_STATIC BOOL initFunctionsForParameters(O2Image *self,
     return self;
 }
 
+// The image of the JPEG data, decoded as the image source for JPEG decodes it. A decode array is not applied
+// (no initializer here does), the other parameters are kept. Not a JPEG, or a damaged one: nil.
 - initWithJPEGDataProvider: (O2DataProvider *) jpegProvider
                     decode: (const O2Float *) decode
                interpolate: (BOOL) interpolate
            renderingIntent: (O2ColorRenderingIntent) renderingIntent
 {
-    O2UnimplementedMethod();
-    return nil;
+    [self release];
+    O2ImageSource_JPEG *source = [[O2ImageSource_JPEG alloc] initWithDataProvider: jpegProvider
+                                                                          options: nil];
+    O2Image *image = (O2Image *) [source createImageAtIndex: 0 options: NULL];
+    [source release];
+    if (image != nil) {
+        image->_interpolate = interpolate;
+        image->_renderingIntent = renderingIntent;
+    }
+    return image;
 }
 
 - initWithPNGDataProvider: (O2DataProvider *) jpegProvider
@@ -492,9 +503,27 @@ ONYX2D_STATIC BOOL initFunctionsForParameters(O2Image *self,
     return [self retain];
 }
 
+/* The same pixels read in another colour space; nothing is converted. CGImageCreateCopyWithColorSpace documents that
+   the new space must have as many components as the image's own, and gives NULL otherwise (and for an image mask).
+   The mask of the image is not carried over. */
 - (O2Image *) copyWithColorSpace: (O2ColorSpaceRef) colorSpace {
-    O2UnimplementedMethod();
-    return nil;
+    if (colorSpace == nil || _isMask || _colorSpace == nil ||
+        O2ColorSpaceGetNumberOfComponents(colorSpace) != O2ColorSpaceGetNumberOfComponents(_colorSpace)) {
+        return nil;
+    }
+
+    return [[O2Image alloc] initWithWidth: _width
+                                   height: _height
+                         bitsPerComponent: _bitsPerComponent
+                             bitsPerPixel: _bitsPerPixel
+                              bytesPerRow: _bytesPerRow
+                               colorSpace: colorSpace
+                               bitmapInfo: _bitmapInfo
+                                  decoder: _decoder
+                                 provider: _provider
+                                   decode: _decode
+                              interpolate: _interpolate
+                          renderingIntent: _renderingIntent];
 }
 
 - (void) setMask: (O2Image *) image {
@@ -2045,8 +2074,8 @@ void O2ImageReadPatternSpan_largb32f_PRE(O2Image *self, O2Float x, O2Float y,
     return [NSString
             stringWithFormat:
                     @"<%@:%p> "
-                    @"width=%d,height=%d,bpc=%d,bpp=%d,bpr=%d,bminfo=%x data "
-                    @"length=%d",
+                    @"width=%zu,height=%zu,bpc=%zu,bpp=%zu,bpr=%zu,bminfo=%x data "
+                    @"length=%zu",
                     [self class], self, _width, _height, _bitsPerComponent,
                     _bitsPerPixel, _bytesPerRow, _bitmapInfo,
                     [_provider length]];

@@ -29,7 +29,93 @@
 
 #ifdef DARLING
 
+// The fonts registered with O2FontRegisterGraphicsFont, the newest last, guarded by the class lock. Each is a
+// dictionary of the font and its PostScript and full names, read once at registration: name lookup runs for
+// every font a program asks for by name. Only the names of CGFontCreateWithFontName are registered; the lists of
+// installed faces and families (O2FontCopyInstalledFaces, CTFontManagerCopyAvailableFontFamilyNames) do not show
+// them.
+static NSMutableArray *registeredGraphicsFonts = nil;
+
+static BOOL sameName(NSString *a, NSString *b) {
+    return a != nil && b != nil && [a caseInsensitiveCompare: b] == NSOrderedSame;
+}
+
+// A new font for the data of the newest registered font that has the name, or NULL.
+static O2FontRef copyRegisteredGraphicsFont(NSString *name) {
+    if (name == nil)
+        return NULL;
+    O2Font_freetype *registered = nil;
+    @synchronized([O2Font_freetype class]) {
+        for (NSDictionary *entry in [registeredGraphicsFonts reverseObjectEnumerator]) {
+            if (sameName([entry objectForKey: @"postScript"], name) ||
+                sameName([entry objectForKey: @"full"], name)) {
+                registered = [[entry objectForKey: @"font"] retain];
+                break;
+            }
+        }
+    }
+    O2FontRef result = [registered copyOpenedFromData];
+    [registered release];
+    return result;
+}
+
+O2FontRegistrationResult O2FontRegisterGraphicsFont(O2FontRef font) {
+    if (font == NULL)
+        return O2FontRegistrationNotFound;
+    if (![(id) font isKindOfClass: [O2Font_freetype class]])
+        return O2FontRegistrationUnrecognized;
+    O2Font_freetype *candidate = (O2Font_freetype *) font;
+    O2FontRef probe = [candidate copyOpenedFromData];
+    if (probe == NULL)
+        return O2FontRegistrationUnrecognized;
+    CFRelease(probe);
+
+    NSString *postScript = (NSString *) O2FontCopyPostScriptName(font);
+    NSString *full = (NSString *) O2FontCopyFullName(font);
+    O2FontRegistrationResult result = O2FontRegistrationSucceeded;
+    @synchronized([O2Font_freetype class]) {
+        if (registeredGraphicsFonts == nil)
+            registeredGraphicsFonts = [[NSMutableArray alloc] init];
+        for (NSDictionary *entry in registeredGraphicsFonts) {
+            if ([entry objectForKey: @"font"] == candidate ||
+                sameName([entry objectForKey: @"postScript"], postScript)) {
+                result = O2FontRegistrationAlreadyRegistered;
+                break;
+            }
+        }
+        if (result == O2FontRegistrationSucceeded) {
+            NSMutableDictionary *entry = [NSMutableDictionary dictionary];
+            [entry setObject: candidate forKey: @"font"];
+            if (postScript != nil)
+                [entry setObject: postScript forKey: @"postScript"];
+            if (full != nil)
+                [entry setObject: full forKey: @"full"];
+            [registeredGraphicsFonts addObject: entry];
+        }
+    }
+    [postScript release];
+    [full release];
+    return result;
+}
+
+O2FontRegistrationResult O2FontUnregisterGraphicsFont(O2FontRef font) {
+    if (font == NULL)
+        return O2FontRegistrationNotFound;
+    @synchronized([O2Font_freetype class]) {
+        for (NSUInteger i = 0; i < [registeredGraphicsFonts count]; i++) {
+            if ([[registeredGraphicsFonts objectAtIndex: i] objectForKey: @"font"] == (id) font) {
+                [registeredGraphicsFonts removeObjectAtIndex: i];
+                return O2FontRegistrationSucceeded;
+            }
+        }
+    }
+    return O2FontRegistrationNotFound;
+}
+
 O2FontRef O2FontCreateWithFontName_platform(NSString *name) {
+    O2FontRef registered = copyRegisteredGraphicsFont(name);
+    if (registered != NULL)
+        return registered;
     return [[O2Font_freetype alloc] initWithFontName: name];
 }
 
@@ -604,7 +690,8 @@ static BOOL O2FontFaceHasOutlines(FT_Face face, const uint32_t *codePoints,
                                   size_t count) {
     for (size_t index = 0; index < count; ++index) {
         FT_UInt glyph = FT_Get_Char_Index(face, codePoints[index]);
-        if (FT_Load_Glyph(face, glyph, FT_LOAD_NO_SCALE | FT_LOAD_NO_BITMAP) != 0 ||
+        if (glyph > UINT16_MAX ||
+            FT_Load_Glyph(face, glyph, FT_LOAD_NO_SCALE | FT_LOAD_NO_BITMAP) != 0 ||
             face->glyph->format != FT_GLYPH_FORMAT_OUTLINE ||
             face->glyph->outline.n_contours == 0)
             return NO;
@@ -1144,6 +1231,24 @@ static NSString *variationAxisName(FT_Face face, FT_UInt nameID) {
     return result;
 }
 
+- (O2FontRef) copyOpenedFromData {
+    if (_sourcePath != nil || _provider == NULL)
+        return NULL;
+    // A file provider's bytes are kept in _faceData, so the file may change or go away after the font was made.
+    O2DataProviderRef source = _provider;
+    O2DataProviderRef held = NULL;
+    if (_faceData != nil)
+        source = held = O2DataProviderCreateWithCFData((CFDataRef) _faceData);
+    O2Font_freetype *result = (O2Font_freetype *) O2FontCreateWithDataProviderAndFaceIndex(source, _sourceFaceIndex);
+    O2DataProviderRelease(held);
+    if (result != nil && _variation != nil) {
+        O2Font_freetype *varied = [result copyWithVariation: _variation];
+        [result release];
+        result = varied;
+    }
+    return result;
+}
+
 - (NSString *) copyPostScriptName {
     const char *name = FT_Get_Postscript_Name(_face);
     if (name == NULL)
@@ -1510,7 +1615,9 @@ NSUInteger O2FreeTypeSubpixelSteps(BOOL quantized) {
         FT_Vector delta = { (FT_Pos)(subpixelIndex * 64 / subpixelSteps), 0 };
         FT_Set_Transform(_face, &ftMatrix, &delta);
 
-        FT_Error error = FT_Load_Glyph(_face, glyph, O2FONT_GLYPH_LOAD_FLAGS);
+        FT_Int32 loadFlags = O2FONT_GLYPH_LOAD_FLAGS |
+                             (FT_IS_SCALABLE(_face) ? FT_LOAD_NO_BITMAP : 0);
+        FT_Error error = FT_Load_Glyph(_face, glyph, loadFlags);
         if (error == 0 && smoothing > 0 &&
             _face->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
             // Widen the outline, keeping it centred on the original.
@@ -1535,6 +1642,9 @@ NSUInteger O2FreeTypeSubpixelSteps(BOOL quantized) {
                           left: slot->bitmap_left
                            top: slot->bitmap_top
                        advance: slot->advance.x];
+        if (cached == nil) {
+            return nil;
+        }
         [cached autorelease];
 
         if (!cacheable) {
@@ -1572,9 +1682,14 @@ NSUInteger O2FreeTypeSubpixelSteps(BOOL quantized) {
                              top: (NSInteger) top
                          advance: (FT_Pos) advance
 {
+    if (srcBitmap == NULL || srcBitmap->width > (unsigned int)INT_MAX) {
+        [self release];
+        return nil;
+    }
+
     bitmap.rows = srcBitmap->rows;
     bitmap.width = srcBitmap->width;
-    bitmap.pitch = srcBitmap->width;
+    bitmap.pitch = (int)srcBitmap->width;
     bitmap.num_grays = 256;
     bitmap.pixel_mode = FT_PIXEL_MODE_GRAY;
     bitmap.palette_mode = 0;
@@ -1586,17 +1701,40 @@ NSUInteger O2FreeTypeSubpixelSteps(BOOL quantized) {
     self->advance = advance;
 
     if (bitmap.rows > 0 && bitmap.width > 0) {
-        size_t bytes = bitmap.rows * bitmap.width;
+        if (srcBitmap->buffer == NULL ||
+            (srcBitmap->pixel_mode != FT_PIXEL_MODE_MONO &&
+             srcBitmap->pixel_mode != FT_PIXEL_MODE_GRAY)) {
+            [self release];
+            return nil;
+        }
+        size_t stride = srcBitmap->pitch < 0
+                ? (size_t)(0u - (unsigned int)srcBitmap->pitch)
+                : (size_t)srcBitmap->pitch;
+        size_t minRowBytes = srcBitmap->pixel_mode == FT_PIXEL_MODE_MONO
+                ? ((size_t)bitmap.width + 7) / 8
+                : (size_t)bitmap.width;
+        if (stride < minRowBytes ||
+            (size_t)bitmap.rows > SIZE_MAX / (size_t)bitmap.width ||
+            (size_t)(bitmap.rows - 1) > SIZE_MAX / stride) {
+            [self release];
+            return nil;
+        }
+        size_t bytes = (size_t)bitmap.rows * (size_t)bitmap.width;
         unsigned char *data = NSZoneMalloc(NULL, bytes);
+        if (data == NULL) {
+            [self release];
+            return nil;
+        }
 
-        for (FT_Int row = 0; row < bitmap.rows; row++) {
-            const unsigned char *srcRow = srcBitmap->buffer + row * srcBitmap->pitch;
-            unsigned char *dstRow = data + row * bitmap.width;
+        for (unsigned int row = 0; row < bitmap.rows; row++) {
+            // The pitch is the offset to the next row for either sign, buffer being the first row.
+            const unsigned char *srcRow = srcBitmap->buffer + (ptrdiff_t)row * srcBitmap->pitch;
+            unsigned char *dstRow = data + (size_t)row * bitmap.width;
 
             if (srcBitmap->pixel_mode == FT_PIXEL_MODE_MONO) {
                 // One bit per pixel, most significant bit first: aliased
                 // coverage is either 0 or 255.
-                for (FT_Int x = 0; x < bitmap.width; x++) {
+                for (unsigned int x = 0; x < bitmap.width; x++) {
                     dstRow[x] = (srcRow[x >> 3] & (0x80 >> (x & 7))) ? 255 : 0;
                 }
             } else {
