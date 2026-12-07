@@ -29,6 +29,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 #import <AppKit/NSToolbarView.h>
 #import <AppKit/NSView.h>
 #import <AppKit/NSWindow-Private.h>
+#import <Foundation/NSSet.h>
 
 NSSize _NSToolbarSizeRegular = {40, 40};
 NSSize _NSToolbarSizeSmall = {32, 32};
@@ -135,6 +136,11 @@ const NSNotificationName NSToolbarChangeAppearanceNotification =
     _window = nil;
     [_view release];
     _palette = nil;
+    if (NS_EXTRA_ALLOCATED(NSToolbar, self)) {
+        [NS_EXTRA(NSToolbar, self)->_centeredItemIdentifier release];
+        [NS_EXTRA(NSToolbar, self)->_centeredItemIdentifiers release];
+    }
+    NS_EXTRA_FREE(NSToolbar, self);
 
     [super dealloc];
 }
@@ -592,6 +598,56 @@ static BOOL isStandardItemIdentifier(NSString *identifier) {
     NS_EXTRA(NSToolbar, self)->_extensionItemsAllowed = flag;
 }
 
+- (BOOL) _wantsToolbarContextMenu {
+    if (NS_EXTRA(NSToolbar, self)->_wantsToolbarContextMenuSet)
+        return NS_EXTRA(NSToolbar, self)->_wantsToolbarContextMenu;
+    return YES;
+}
+
+- (void) _setWantsToolbarContextMenu: (BOOL) flag {
+    NS_EXTRA(NSToolbar, self)->_wantsToolbarContextMenuSet = YES;
+    NS_EXTRA(NSToolbar, self)->_wantsToolbarContextMenu = flag;
+}
+
+- (CGFloat) preferredPrincipalItemWidthRatio {
+    return NS_EXTRA(NSToolbar, self)->_preferredPrincipalItemWidthRatio;
+}
+
+- (void) setPreferredPrincipalItemWidthRatio: (CGFloat) ratio {
+    NS_EXTRA(NSToolbar, self)->_preferredPrincipalItemWidthRatio = ratio;
+}
+
+- (NSToolbarItemIdentifier) centeredItemIdentifier {
+    return NS_EXTRA(NSToolbar, self)->_centeredItemIdentifier;
+}
+
+- (void) setCenteredItemIdentifier: (NSToolbarItemIdentifier) identifier {
+    identifier = [identifier copy];
+    [NS_EXTRA(NSToolbar, self)->_centeredItemIdentifier release];
+    NS_EXTRA(NSToolbar, self)->_centeredItemIdentifier = identifier;
+}
+
+- (NSSet<NSToolbarItemIdentifier> *) centeredItemIdentifiers {
+    NSSet *identifiers = NS_EXTRA(NSToolbar, self)->_centeredItemIdentifiers;
+    return identifiers != nil ? identifiers : [NSSet set];
+}
+
+- (void) setCenteredItemIdentifiers: (NSSet<NSToolbarItemIdentifier> *) identifiers {
+    identifiers = [identifiers copy];
+    [NS_EXTRA(NSToolbar, self)->_centeredItemIdentifiers release];
+    NS_EXTRA(NSToolbar, self)->_centeredItemIdentifiers = identifiers;
+}
+
+- (void) removeItemWithItemIdentifier: (NSToolbarItemIdentifier) identifier {
+    if (identifier == nil)
+        return;
+    for (NSInteger i = (NSInteger)[_items count] - 1; i >= 0; i--) {
+        if ([[[_items objectAtIndex: i] itemIdentifier] isEqualToString: identifier]) {
+            [self removeItemAtIndex: i];
+        }
+    }
+}
+
 - (void) setSelectedItemIdentifier: (NSString *) identifier {
     identifier = [identifier copy];
     [_selectedItemIdentifier release];
@@ -650,6 +706,38 @@ static BOOL isStandardItemIdentifier(NSString *identifier) {
 
 - (void) _setWindow: (NSWindow *) window {
     _window = window;
+}
+
+// Private (not in the public documentation or headers). An application subclass of NSToolbar reads the window that the toolbar is in through
+// the key-value coding key _logicalWindow while its toolbar creates its items, for instance to give a search field in the toolbar that window
+// as its delegate. Without the key the lookup raised NSUnknownKeyException. GUESS (the name is what applications ask for; not confirmed on a
+// Mac): the logical window is the window the toolbar was set on, and nil for a toolbar that is in no window.
+- (NSWindow *) _logicalWindow {
+    return _window;
+}
+
+- (NSWindow *) _window {
+    return _window;
+}
+
+- (NSWindow *) _containingWindow {
+    return _window;
+}
+
+- (BOOL) _fullScreenAutohidingEnabled {
+    return NS_EXTRA(NSToolbar, self)->_fullScreenAutohidingEnabled;
+}
+
+- (void) _setFullScreenAutohidingEnabled: (BOOL) enabled {
+    NS_EXTRA(NSToolbar, self)->_fullScreenAutohidingEnabled = enabled;
+}
+
+- (void) _disableFullScreenAutohiding {
+    [self _setFullScreenAutohidingEnabled: NO];
+}
+
+- (void) _enableFullScreenAutohiding {
+    [self _setFullScreenAutohidingEnabled: YES];
 }
 
 - (NSArray *) _allowedToolbarItems {

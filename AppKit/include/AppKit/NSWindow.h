@@ -394,6 +394,7 @@ typedef NS_ENUM(NSInteger, NSWindowUserTabbingPreference) {
         NSInteger _fullScreenTransition;
         NSUInteger _fullScreenTransitionGeneration;
         BOOL _fullScreenSized, _fullScreenUpdatePending;
+        NSNotificationName _fullScreenNotificationPending; // a constant: not retained
         // The in-window menu strip was hidden for full screen (and comes back when it ends).
         BOOL _menuViewHiddenForFullScreen;
         BOOL _menuViewHiddenForInvisibleTitlebar;
@@ -566,7 +567,7 @@ typedef NS_ENUM(NSInteger, NSWindowUserTabbingPreference) {
 // and has a tabbing identifier of its own or prefers tabs.
 @property(nullable, nonatomic, readonly) NSWindowTabGroup *tabGroup;
 
-@property(null_unspecified, nonatomic, retain) id windowController;
+@property(nullable, nonatomic, weak) id windowController;
 - (null_unspecified NSArray *) drawers;
 
 @property(nonatomic, readonly) NSInteger windowNumber;

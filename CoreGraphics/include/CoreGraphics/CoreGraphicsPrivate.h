@@ -43,6 +43,8 @@ extern CGError CGSNewConnection(_Nullable CGSDictionaryObj attribs, CGSConnectio
 extern CGError CGSReleaseConnection(CGSConnectionID connId);
 extern CGSConnectionID _CGSDefaultConnection(void);
 extern CGError CGSSetDenyWindowServerConnections(Boolean deny);
+// Sets no window server debugging options (there are none here) and succeeds.
+extern CGError CGSSetDebugOptions(uint32_t options);
 // Whether CGSSetDenyWindowServerConnections() denied the process connections to the window system.
 extern Boolean _CGSWindowServerConnectionsDenied(void);
 extern void CGSShutdownServerConnections(void);
@@ -782,6 +784,14 @@ extern bool CGColorTransformConvertColorComponents(CGColorTransformRef transform
 // The colour in the transform's destination space, alpha kept.
 extern CGColorRef CGColorTransformConvertColor(CGColorTransformRef transform, CGColorRef color, CGColorRenderingIntent intent);
 
+// The kind of a colour space as an integer, for callers that do not use the model.
+// QUIRK: values observed black-box on macOS 26.1 (probe p16): device gray 0, device RGB 1, device CMYK 2,
+// calibrated gray 3, calibrated RGB 4, Lab 5, every named or ICC profile space 6, indexed 7, pattern 9
+// (with or without a base space). 8 was not observed and is not assigned. A NULL space gives -1 (observed
+// on macOS 26.7.3 and 10.14.4). A DeviceN space was not observed: it aborts with a message.
+// Test: tests/coregraphics-colorspace-get-type.c
+extern int32_t CGColorSpaceGetType(CGColorSpaceRef space);
+
 // Whether two spaces are the same space: the same object, equal spaces
 // (CFEqual), or spaces of one model with the same ICC data. False when only one
 // of them is NULL.
@@ -812,5 +822,29 @@ __END_DECLS
 
 #include <CoreGraphics/CGContextDelegatePrivate.h>
 #include <CoreGraphics/CGStylePrivate.h>
+
+__BEGIN_DECLS
+
+extern CGBlendMode CGContextGetBlendMode(CGContextRef context);
+extern CGTextDrawingMode CGContextGetTextDrawingMode(CGContextRef context);
+extern CGFloat CGContextGetLineWidth(CGContextRef context);
+extern CGLineCap CGContextGetLineCap(CGContextRef context);
+extern CGLineJoin CGContextGetLineJoin(CGContextRef context);
+extern CGFloat CGContextGetMiterLimit(CGContextRef context);
+extern CGFloat CGContextGetFlatness(CGContextRef context);
+extern CGFloat CGContextGetFontSize(CGContextRef context);
+extern CGStyleRef CGContextGetStyle(CGContextRef context);
+extern CGColorRenderingIntent CGContextGetRenderingIntent(CGContextRef context);
+extern CGFloat CGContextGetCharacterSpacing(CGContextRef context);
+extern CGSize CGContextGetPatternPhase(CGContextRef context);
+extern bool CGContextGetAlphaIsShape(CGContextRef context);
+extern void *CGContextGetSoftMask(CGContextRef context);
+extern void CGContextSetSoftMask(CGContextRef context, void *softMask);
+extern float CGContextGetEDRTargetHeadroom(CGContextRef context);
+extern void *CGContextGetContentToneMappingInfo(CGContextRef context);
+extern CGColorSpaceRef CGContextGetFillColorSpace(CGContextRef context);
+extern CGColorSpaceRef CGContextGetStrokeColorSpace(CGContextRef context);
+
+__END_DECLS
 
 #endif

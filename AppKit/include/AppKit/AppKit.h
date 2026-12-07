@@ -22,6 +22,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 #import <AppKit/NSATSTypesetter.h>
 #import <AppKit/NSAccessibility.h>
 #import <AppKit/NSAccessibilityCustomAction.h>
+#import <AppKit/NSAccessibilityCustomRotor.h>
 #import <AppKit/NSAccessibilityElement.h>
 #import <AppKit/NSActionCell.h>
 #import <AppKit/NSAffineTransform.h>
@@ -64,6 +65,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 #import <AppKit/NSController.h>
 #import <AppKit/NSCursor.h>
 #import <AppKit/NSCustomImageRep.h>
+#import <AppKit/NSButtonTouchBarItem.h>
 #import <AppKit/NSCustomTouchBarItem.h>
 #import <AppKit/NSDatePicker.h>
 #import <AppKit/NSDatePickerCell.h>
@@ -77,6 +79,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 #import <AppKit/NSDraggingSession.h>
 #import <AppKit/NSFilePromiseProvider.h>
 #import <AppKit/NSFilePromiseReceiver.h>
+#import <AppKit/NSMediaLibraryBrowserController.h>
 #import <AppKit/NSDrawer.h>
 #import <AppKit/NSEPSImageRep.h>
 #import <AppKit/NSEvent.h>
@@ -95,6 +98,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 #import <AppKit/NSGradient.h>
 #import <AppKit/NSGraphics.h>
 #import <AppKit/NSGraphicsContext.h>
+#import <AppKit/NSGridView.h>
 #import <AppKit/NSGroupTouchBarItem.h>
 #import <AppKit/NSHaptics.h>
 #import <AppKit/NSHelpManager.h>
@@ -197,6 +201,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 #import <AppKit/NSStepper.h>
 #import <AppKit/NSStepperCell.h>
 #import <AppKit/NSStoryboard.h>
+#import <AppKit/NSStoryboardSegue.h>
 #import <AppKit/NSStringDrawing.h>
 #import <AppKit/NSSwitch.h>
 #import <AppKit/NSTabView.h>
@@ -221,6 +226,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 #import <AppKit/NSTextRange.h>
 #import <AppKit/NSTextContentManager.h>
 #import <AppKit/NSTextLayoutManager.h>
+#import <AppKit/NSTextSelection.h>
 #import <AppKit/NSTextTab.h>
 #import <AppKit/NSTextTable.h>
 #import <AppKit/NSTextTableBlock.h>
@@ -234,6 +240,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 #import <AppKit/NSMenuToolbarItem.h>
 #import <AppKit/NSTouch.h>
 #import <AppKit/NSTouchBar.h>
+#import <AppKit/NSTextContent.h>
 #import <AppKit/NSTouchBarItem.h>
 #import <AppKit/NSTrackingArea.h>
 #import <AppKit/NSTrackingSeparatorToolbarItem.h>

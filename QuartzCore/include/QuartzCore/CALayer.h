@@ -125,6 +125,7 @@ CA_EXPORT CAToneMapMode const CAToneMapModeIfSupported;
         BOOL _needsLayout;
         NSString *_preferredDynamicRange;
         NSString *_toneMapMode;
+        CGFloat _contentsHeadroom;
         BOOL _allowsEdgeAntialiasing;
         CAEdgeAntialiasingMask _edgeAntialiasingMask;
         CATransform3D _transform;
@@ -181,6 +182,8 @@ CA_EXPORT CAToneMapMode const CAToneMapModeIfSupported;
         BOOL _layerWantsExtendedDynamicRangeContent;
         CGFloat _contentsMaximumDesiredEDR;
         NSMutableArray *_presentationModifiers;
+        BOOL _allowsGroupBlending;
+        BOOL _needsLayoutOnGeometryChange;
     NS_EXTRA_IVARS_END(CALayer)
 }
 
@@ -217,6 +220,8 @@ CA_EXPORT CAToneMapMode const CAToneMapModeIfSupported;
 // Stored for callers; CARenderer draws standard dynamic range only.
 @property(copy) CADynamicRange preferredDynamicRange;
 @property(copy) CAToneMapMode toneMapMode;
+// The headroom of the contents above standard white (macOS 15); 0, untagged, by default.
+@property CGFloat contentsHeadroom;
 
 @property CATransform3D transform;
 @property CATransform3D sublayerTransform;
@@ -252,6 +257,7 @@ CA_EXPORT CAToneMapMode const CAToneMapModeIfSupported;
 @property CGPathRef shadowPath;
 @property(getter=isHidden) BOOL hidden;
 @property BOOL allowsGroupOpacity;
+@property BOOL allowsGroupBlending;
 
 // Stored only; CARenderer does not yet antialias layer edges.
 @property BOOL allowsEdgeAntialiasing;
@@ -259,6 +265,8 @@ CA_EXPORT CAToneMapMode const CAToneMapModeIfSupported;
 
 // When YES, a change of the bounds size marks the layer as needing display.
 @property BOOL needsDisplayOnBoundsChange;
+// When YES, geometry changes mark the layer as needing layout.
+@property BOOL needsLayoutOnGeometryChange;
 
 // Rendering hints. They are stored, but CARenderer draws every layer flat,
 // front-facing and unrasterized, on the calling thread.

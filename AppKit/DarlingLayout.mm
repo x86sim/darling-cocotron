@@ -10,6 +10,7 @@
 #include <set>
 #include <vector>
 #include <cmath>
+#include <algorithm>
 
 // Layout guides take part as rectangles without a view. The solved frame
 // is set on the guide, measured from its owning view's own origin.
@@ -437,6 +438,45 @@ private:
                              mask & NSViewMaxYMargin, mask & NSViewHeightSizable, mask & NSViewMinYMargin);
     }
 
+    // The Auto Layout documentation says an ambiguous layout has several valid solutions and the system picks one.
+    // A variable no constraint mentions is never solved, so its view landed at the root's origin on that axis
+    // (0 in the root's coordinates). That axis keeps the view's
+    // position in its superview, which is what macOS 26.7.3 and 10.14.4 give (black-box observation with the test
+    // below, tier 2). Scope: only an axis no constraint
+    // mentions; one that is mentioned but undetermined (a container pinned only to its own subviews) is not kept.
+    // Test: tests/appkit-layout-underconstrained-origin.m
+    void keepUndeterminedOrigins() {
+        std::vector<kiwi::Variable> mentioned;
+        for (const std::vector<Item> *items : {&required, &soft})
+            for (const Item &item : *items)
+                for (const kiwi::Term &term : item.constraint.expression().terms())
+                    if (term.coefficient() != 0) mentioned.push_back(term.variable());
+        std::sort(mentioned.begin(), mentioned.end());
+        auto isMentioned = [&](const kiwi::Variable &v) { return std::binary_search(mentioned.begin(), mentioned.end(), v); };
+        for (NSView *view : traversal) {
+            if (view == root || [view translatesAutoresizingMaskIntoConstraints]) continue;
+            Geometry &g = geometry.at(view);
+            bool keepX = !isMentioned(g.x), keepY = !isMentioned(g.y);
+            if (!keepX && !keepY) continue;
+            NSView *parent = [view superview];
+            Geometry &p = geometry.at(parent);
+            // The inverse of applyResults: the frame less the parent's bounds origin, which a clip view does not add.
+            NSPoint offset = [parent isKindOfClass:[NSClipView class]] ? NSZeroPoint : [parent bounds].origin;
+            NSPoint origin = NSMakePoint([view frame].origin.x - offset.x, [view frame].origin.y - offset.y);
+            generatedOwner = view;
+            generatedOrdinal = 500;
+            if (keepX)
+                add(g.x - p.x == origin.x);
+            if (keepY) {
+                if ([parent isFlipped])
+                    add(g.y - p.y == origin.y);
+                else
+                    add(p.y + p.height - g.y - g.height == origin.y);
+            }
+        }
+        generatedOwner = nil;
+    }
+
     void build() {
         for (NSView *view : traversal) {
             Geometry &g = geometry.at(view);
@@ -489,6 +529,7 @@ private:
             default: [NSException raise:NSInvalidArgumentException format:@"Invalid constraint relation: %@", constraint];
             }
         }
+        keepUndeterminedOrigins();
         if (mode == FitMode) {
             Geometry &g = geometry.at(root);
             generatedOwner = root;
@@ -683,11 +724,22 @@ private:
             // The frames set here are the result of this pass, not new input to the next one.
             NSView *previous = viewBeingPlaced;
             viewBeingPlaced = entry.first;
+            NSRect before = [entry.first frame];
             @try {
                 [entry.first setFrame:entry.second];
             } @finally {
                 viewBeingPlaced = previous;
             }
+            // QUIRK: the superview's -layout runs after a pass gave a view that translates no autoresizing mask a
+            // new frame, also when nothing else marked the superview. Not documented. Evidence (tier 2): black-box
+            // observation on macOS 26.1, P22 prints only frames: a document view with only minimum-size constraints
+            // is at the host's size after every pass when the host's -layout sets it (idle, document-layout and
+            // sibling-constraint passes included), and at the 200 x 200 minimum when nothing does. That the host's
+            // -layout is what runs after each pass is inferred from those frames, not counted. The test passes on
+            // macOS 26.7.3 and Mac OS X 10.14.4 (x86_64).
+            // Test: tests/appkit-layout-superview-layout-after-solve.m
+            if (!NSEqualRects(before, [entry.first frame]))
+                [[entry.first superview] _solverMovedSubview];
         }
         for (NSLayoutGuide *guide : guides) {
             NSView *owner = [guide owningView];

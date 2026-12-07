@@ -5,22 +5,29 @@
  * classes that load named assets from a bundle.
  */
 #import <Foundation/Foundation.h>
+#import <AppKit/NSImage.h>
 
-// The color space a catalog color is stored in.
+// The color space a catalog color is stored in. The numbers are the codes a catalog stores.
 typedef NS_ENUM(NSUInteger, NSAssetCatalogColorSpace) {
     NSAssetCatalogColorSpaceSRGB = 1,
     NSAssetCatalogColorSpaceGrayGamma22 = 2,
     NSAssetCatalogColorSpaceDisplayP3 = 3,
+    NSAssetCatalogColorSpaceExtendedSRGB = 4,
+    NSAssetCatalogColorSpaceExtendedLinearSRGB = 5,
+    NSAssetCatalogColorSpaceExtendedGray = 6,
 };
 
 // One stored value of a named color: the one for the default appearance, or
-// the one for a dark appearance.
+// the one for a dark appearance. A value that refers to a system color (a class
+// method of NSColor, such as labelColor) names it and also carries the color
+// that name had when the catalog was compiled, in the components.
 @interface NSAssetCatalogColor : NSObject {
 @public
     NSAssetCatalogColorSpace colorSpace;
     BOOL dark;
     NSUInteger componentCount;
     double components[4];
+    NSString *systemColorName; // nil unless the value refers to a system color
 }
 @end
 
@@ -49,4 +56,16 @@ typedef NS_ENUM(NSUInteger, NSAssetCatalogColorSpace) {
 // image of that name or none of its renditions can be read.
 - (NSImage *) imageNamed: (NSString *) name;
 
+// The named custom symbol (an image set of vector glyphs) sized as macOS sizes it for the point size (0 for the
+// default, 13), glyph weight (an NSFontWeight) and symbol scale (an NSImageSymbolScale, 0 for medium). The
+// image is a template. nil if the catalog has no symbol of that name.
+- (NSImage *) symbolImageNamed: (NSString *) name pointSize: (CGFloat) pointSize weight: (CGFloat) weight
+                         scale: (NSInteger) symbolScale;
+
+@end
+
+// Set on the image of a custom symbol, so that a symbol configuration is applied by sizing the symbol again from
+// the catalog (implemented in NSImage.m).
+@interface NSImage (NSAssetCatalogSymbol)
+- (void) _setCatalogSymbolSource: (NSAssetCatalog *) catalog name: (NSString *) name;
 @end

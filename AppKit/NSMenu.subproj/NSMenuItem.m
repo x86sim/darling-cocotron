@@ -37,6 +37,11 @@ NSString *const NSAppleMenuName = @"NSAppleMenu";
 @interface NSMenuItemCell : NSButtonCell
 @end
 
+static char kMenuItemSubtitleKey;
+static char kMenuItemAutoLocKey;
+static char kMenuItemAutoMirrorKey;
+static char kMenuItemMatchImageKey;
+
 @implementation NSMenuItem
 
 NS_EXTRA_SYNTHESIZE_ASSIGN(NSMenuItem, alternate, _alternate, BOOL, isAlternate, setAlternate:)
@@ -44,6 +49,17 @@ NS_EXTRA_SYNTHESIZE_ASSIGN(NSMenuItem, allowsKeyEquivalentWhenHidden, _allowsKey
 NS_EXTRA_SYNTHESIZE_COPY(NSMenuItem, identifier, _identifier, NSUserInterfaceItemIdentifier, identifier, setIdentifier:)
 NS_EXTRA_SYNTHESIZE_RETAIN(NSMenuItem, view, _view, NSView *, view, setView:)
 NS_EXTRA_SYNTHESIZE_RETAIN(NSMenuItem, badge, _badge, NSMenuItemBadge *, badge, setBadge:)
+
+// QUIRK: the private class method +_systemImageNameForAction:tag: exists and answers nil instead of
+// raising for an unrecognized selector. Not documented. Evidence: black-box observation (tier 2) on
+// macOS 26.7.3: the class method exists (type encoding @32@0:8:16q24); it answers the name of a
+// system image for standard actions (copy:, paste:, cut:, undo:, terminate: and others) and nil for
+// a NULL action and for an action it does not know. Darling draws no menu images, so it answers nil
+// for every action, which is also what macOS answers for unknown ones. The method does not exist on
+// macOS 10.14.4. Test: appkit-view-menuitem-private-class-methods.m
++ (NSString *) _systemImageNameForAction: (SEL) action tag: (NSInteger) tag {
+    return nil;
+}
 
 + (NSMenuItem *) separatorItem {
     NSMenuItem *item = [[self alloc] initWithTitle: @""
@@ -73,6 +89,10 @@ NS_EXTRA_SYNTHESIZE_RETAIN(NSMenuItem, badge, _badge, NSMenuItemBadge *, badge, 
     [coder encodeInt: NS_EXTRA(NSMenuItem, self)->_tag forKey: @"NSTag"];
     [coder encodeObject: NSStringFromSelector(NS_EXTRA(NSMenuItem, self)->_action) forKey: @"NSAction"];
     [coder encodeObject: [self target] forKey: @"NSTarget"];
+    if (NS_EXTRA(NSMenuItem, self)->_representedObject != nil)
+        [coder encodeObject: NS_EXTRA(NSMenuItem, self)->_representedObject forKey: @"NSRepObject"];
+    if (!NS_EXTRA(NSMenuItem, self)->_enabled)
+        [coder encodeBool: YES forKey: @"NSIsDisabled"];
 }
 
 // Sets the defaults of a new item. -initWithCoder: calls this instead of the overridable
@@ -119,6 +139,9 @@ static void setMenuItemDefaults(NSMenuItem *self, NSString *title, SEL action, N
         if ([keyed containsValueForKey: @"NSState"])
             NS_EXTRA(NSMenuItem, self)->_state = [keyed decodeIntForKey: @"NSState"];
         NS_EXTRA(NSMenuItem, self)->_hidden = [keyed decodeBoolForKey: @"NSIsHidden"];
+        if ([keyed decodeBoolForKey: @"NSIsDisabled"])
+            NS_EXTRA(NSMenuItem, self)->_enabled = NO;
+        NS_EXTRA(NSMenuItem, self)->_representedObject = [[keyed decodeObjectForKey: @"NSRepObject"] retain];
         NS_EXTRA(NSMenuItem, self)->_image = [[coder decodeObjectForKey: @"NSImage"] retain];
         if ([keyed decodeBoolForKey: @"NSIsSeparator"]) {
             [_title release];
@@ -196,6 +219,8 @@ static void setMenuItemDefaults(NSMenuItem *self, NSString *title, SEL action, N
     [NS_EXTRA(NSMenuItem, self)->_toolTip release];
     [NS_EXTRA(NSMenuItem, self)->_badge release];
     [NS_EXTRA(NSMenuItem, self)->_actionImage release];
+    [NS_EXTRA(NSMenuItem, self)->_highlightedImage release];
+    [NS_EXTRA(NSMenuItem, self)->_keyEquivalentDisplayOverride release];
     NS_EXTRA_FREE(NSMenuItem, self);
     [super dealloc];
 }
@@ -222,6 +247,24 @@ static void setMenuItemDefaults(NSMenuItem *self, NSString *title, SEL action, N
     NS_EXTRA(NSMenuItem, copy)->_toolTip = [NS_EXTRA(NSMenuItem, self)->_toolTip copyWithZone: zone];
     NS_EXTRA(NSMenuItem, copy)->_badge = [NS_EXTRA(NSMenuItem, self)->_badge retain];
     NS_EXTRA(NSMenuItem, copy)->_actionImage = [NS_EXTRA(NSMenuItem, self)->_actionImage retain];
+    NS_EXTRA(NSMenuItem, copy)->_highlightedImage = [NS_EXTRA(NSMenuItem, self)->_highlightedImage retain];
+    NS_EXTRA(NSMenuItem, copy)->_keyEquivalentDisplayOverride = [NS_EXTRA(NSMenuItem, self)->_keyEquivalentDisplayOverride copyWithZone: zone];
+    NSString *subtitle = objc_getAssociatedObject(self, &kMenuItemSubtitleKey);
+    if (subtitle != nil)
+        objc_setAssociatedObject(copy, &kMenuItemSubtitleKey, subtitle,
+                                 OBJC_ASSOCIATION_COPY_NONATOMIC);
+    NSNumber *autoLoc = objc_getAssociatedObject(self, &kMenuItemAutoLocKey);
+    if (autoLoc != nil)
+        objc_setAssociatedObject(copy, &kMenuItemAutoLocKey, autoLoc,
+                                 OBJC_ASSOCIATION_RETAIN);
+    NSNumber *autoMirror = objc_getAssociatedObject(self, &kMenuItemAutoMirrorKey);
+    if (autoMirror != nil)
+        objc_setAssociatedObject(copy, &kMenuItemAutoMirrorKey, autoMirror,
+                                 OBJC_ASSOCIATION_RETAIN);
+    NSNumber *matchImage = objc_getAssociatedObject(self, &kMenuItemMatchImageKey);
+    if (matchImage != nil)
+        objc_setAssociatedObject(copy, &kMenuItemMatchImageKey, matchImage,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     // QUIRK: a copy keeps the accessibility label that was set on the original and none of the
     // other accessibility values. Not documented. Evidence: black-box observation on macOS 26.7.3
     // (tier 2): after setting every accessibility property of an item, its copy had the label only.
@@ -356,6 +399,11 @@ static void setMenuItemDefaults(NSMenuItem *self, NSString *title, SEL action, N
 
 - (BOOL) isSectionHeader {
     return NS_EXTRA(NSMenuItem, self)->_isSectionHeader;
+}
+
+- (void) setSectionHeader: (BOOL) flag {
+    NS_EXTRA(NSMenuItem, self)->_isSectionHeader = flag;
+    [_menu itemChanged: self];
 }
 
 - (BOOL) isSeparatorItem {
@@ -618,10 +666,87 @@ static NSString *keyEquivalentKeyName(NSString *key, BOOL symbols) {
     return NS_EXTRA(NSMenuItem, self)->_actionImage;
 }
 
+- (BOOL) _hasActionImage {
+    return NS_EXTRA(NSMenuItem, self)->_actionImage != nil;
+}
+
 - (void) _setActionImage: (NSImage *) image {
     image = [image retain];
     [NS_EXTRA(NSMenuItem, self)->_actionImage release];
     NS_EXTRA(NSMenuItem, self)->_actionImage = image;
+}
+
+// Private AppKit API (macOS 26): the image shown in place of the item's image while the item is highlighted,
+// the way NSButtonCell's alternateImage replaces its image while the button is pressed. Stored and returned
+// (nil by default); the submenu and pop-up views draw it for the highlighted row.
+// Provenance: the name was observed at run time by our own hook (an app sent -_setHighlightedImage: to an
+// NSMenuItem); the behaviour is inferred from the name and the public alternateImage analogue (inference tier:
+// name only). The getter -_highlightedImage is the matching pair.
+- (NSImage *) _highlightedImage {
+    return NS_EXTRA(NSMenuItem, self)->_highlightedImage;
+}
+
+- (void) _setHighlightedImage: (NSImage *) image {
+    image = [image retain];
+    [NS_EXTRA(NSMenuItem, self)->_highlightedImage release];
+    NS_EXTRA(NSMenuItem, self)->_highlightedImage = image;
+}
+
+// Private AppKit SPI: custom display string for the item's key equivalent.
+// Stored and copied, and notifies the owning menu; Cocotron's menu drawing
+// does not substitute it yet.
+- (NSString *) _keyEquivalentDisplayOverride {
+    return NS_EXTRA(NSMenuItem, self)->_keyEquivalentDisplayOverride;
+}
+
+- (void) _setKeyEquivalentDisplayOverride: (NSString *) overrideString {
+    NSString *copied = [overrideString copy];
+    [NS_EXTRA(NSMenuItem, self)->_keyEquivalentDisplayOverride release];
+    NS_EXTRA(NSMenuItem, self)->_keyEquivalentDisplayOverride = copied;
+    [_menu itemChanged: self];
+}
+
+- (NSString *) subtitle {
+    return objc_getAssociatedObject(self, &kMenuItemSubtitleKey);
+}
+
+- (void) setSubtitle: (NSString *) subtitle {
+    objc_setAssociatedObject(self, &kMenuItemSubtitleKey, subtitle,
+                             OBJC_ASSOCIATION_COPY_NONATOMIC);
+    [_menu itemChanged: self];
+}
+
+- (BOOL) allowsAutomaticKeyEquivalentLocalization {
+    NSNumber *v = objc_getAssociatedObject(self, &kMenuItemAutoLocKey);
+    return v != nil ? [v boolValue] : YES;
+}
+
+- (void) setAllowsAutomaticKeyEquivalentLocalization: (BOOL) flag {
+    objc_setAssociatedObject(self, &kMenuItemAutoLocKey,
+                             [NSNumber numberWithBool: flag],
+                             OBJC_ASSOCIATION_RETAIN);
+}
+
+- (BOOL) allowsAutomaticKeyEquivalentMirroring {
+    NSNumber *v = objc_getAssociatedObject(self, &kMenuItemAutoMirrorKey);
+    return v != nil ? [v boolValue] : YES;
+}
+
+- (void) setAllowsAutomaticKeyEquivalentMirroring: (BOOL) flag {
+    objc_setAssociatedObject(self, &kMenuItemAutoMirrorKey,
+                             [NSNumber numberWithBool: flag],
+                             OBJC_ASSOCIATION_RETAIN);
+}
+
+- (BOOL) _matchImageToControlSize {
+    NSNumber *v = objc_getAssociatedObject(self, &kMenuItemMatchImageKey);
+    return v != nil ? [v boolValue] : NO;
+}
+
+- (void) _setMatchImageToControlSize: (BOOL) flag {
+    objc_setAssociatedObject(self, &kMenuItemMatchImageKey,
+                             [NSNumber numberWithBool: flag],
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
 @end

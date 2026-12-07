@@ -713,7 +713,12 @@ static Class _rulerViewClass = nil;
     NS_EXTRA(NSScrollView, self)->_minMagnification = 0.25;
     NS_EXTRA(NSScrollView, self)->_maxMagnification = 4.0;
 
-    [self setLineScroll: 1.0];
+    // QUIRK: a scroll view made in code has a line scroll of 10 points on both axes (a page scroll of 10
+    // too), as an archived one does. Not documented. Evidence: black-box observation of
+    // -[NSScrollView initWithFrame:] on macOS 10.14.4 and 26.7.3 (tier 2). With 1, a wheel notch
+    // scrolled 3 points and a scroller arrow click 1.
+    // Test: appkit-scrollview-scroll-wheel (test_default_line_scroll)
+    [self setLineScroll: 10.0];
     [self setPageScroll: 10.0]; // entirely arbitrary
     [self setAutoresizesSubviews: YES];
 
@@ -966,7 +971,8 @@ static Class _rulerViewClass = nil;
 
 - (void) setDocumentView: (NSView *) view {
     [_clipView setDocumentView: view];
-    [self reflectScrolledClipView: _clipView];
+    // Lays out the header, corner and scrollers for the new document; -tile reflects the clip view.
+    [self tile];
 }
 
 - (void) setContentView: (NSClipView *) clipView {
@@ -1409,7 +1415,8 @@ static CGFloat clampMagnification(NSScrollView *self, CGFloat value) {
         break;
 
     case NSBezelBorder:
-        NSDrawGrayBezel(_bounds, rect);
+        [[self graphicsStyle] drawTextFieldOutlineInRect: _bounds
+                                                 enabled: YES];
         break;
 
     case NSGrooveBorder:
@@ -1448,7 +1455,7 @@ static const CGFloat NSScrollViewLinesPerWheelNotch = 3;
         deltaY *= [self verticalLineScroll] * NSScrollViewLinesPerWheelNotch;
     }
 
-    visible.origin.x += deltaX;
+    visible.origin.x -= deltaX;
     visible.origin.y += deltaY * direction;
 
     if (visible.origin.y < bounds.origin.y)
@@ -1616,7 +1623,7 @@ static NSPoint NSScrollViewClampedOrigin(NSPoint origin, NSRect visible, NSRect 
         motion->lastPreciseTime = now;
         const NSScrollViewTuning *tuning = NSScrollViewTuningInUse();
         CGFloat factor = tuning->touchpadGain * (1 + tuning->touchpadAccel * MIN(speed / NSScrollViewTouchpadFullSpeed, 1.0));
-        NSPoint step = NSMakePoint(deltaX * factor, deltaY * direction * factor);
+        NSPoint step = NSMakePoint(-deltaX * factor, deltaY * direction * factor);
         motion->position = NSScrollViewClampedOrigin(NSMakePoint(origin.x + step.x, origin.y + step.y), [documentView visibleRect],
                                                      [documentView bounds]);
         if (motion->sampleCount == 8) {
@@ -1644,7 +1651,7 @@ static NSPoint NSScrollViewClampedOrigin(NSPoint origin, NSRect visible, NSRect 
     motion->lastWheelTime = now;
     const NSScrollViewTuning *tuning = NSScrollViewTuningInUse();
     CGFloat wheelFactor = tuning->wheelGain * (1 + tuning->wheelAccel * 0.4 * motion->wheelStreak);
-    motion->target.x += [event scrollingDeltaX] * [self horizontalLineScroll] * NSScrollViewLinesPerWheelNotch * wheelFactor;
+    motion->target.x -= [event scrollingDeltaX] * [self horizontalLineScroll] * NSScrollViewLinesPerWheelNotch * wheelFactor;
     motion->target.y += [event scrollingDeltaY] * direction * [self verticalLineScroll] * NSScrollViewLinesPerWheelNotch * wheelFactor;
     motion->target = NSScrollViewClampedOrigin(motion->target, [documentView visibleRect], [documentView bounds]);
     motion->mode = 1;
@@ -1744,6 +1751,13 @@ static NSPoint NSScrollViewClampedOrigin(NSPoint origin, NSRect visible, NSRect 
         [self _verticalScroll: _verticalScroller];
     if ([self hasHorizontalScroller])
         [self _horizontalScroll: _horizontalScroller];
+}
+
+- (void) addFloatingSubview: (NSView *) view forAxis: (NSEventGestureAxis) axis {
+    (void) axis;
+    if (view == nil)
+        return;
+    [self addSubview: view];
 }
 
 @end

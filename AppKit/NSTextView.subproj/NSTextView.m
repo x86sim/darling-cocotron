@@ -81,10 +81,14 @@ NSString *const NSTouchBarItemIdentifierTextList =
 @end
 
 @interface NSTextView ()
+// NSTextKit2.m: a view that uses TextKit 2 draws, and places the caret, from its text layout manager; NO for other views.
+- (BOOL) _drawTextWithTextLayoutManagerInRect: (NSRect) rect usingViewport: (BOOL) usingViewport;
+- (BOOL) _textLayoutManagerViewRect: (NSRect *) result forCharacterRange: (NSRange) range;
 - (NSUInteger) _linkedCharacterIndexAtPoint: (NSPoint) point;
 - (NSUInteger) glyphIndexForPoint: (NSPoint) point
         fractionOfDistanceThroughGlyph: (CGFloat *) fraction;
 - (void) _updateTypingAttributes;
+- (void) _updateTextKit2ObjectsForReplacedContainer; // NSTextKit2.m
 - (void) _setDefaultSettings;
 - (void) _applyTypedTextSubstitutionsForRange: (NSRange) typed;
 - (void) _pasteRestrictedToTypes: (NSArray *) types;
@@ -114,6 +118,7 @@ NSString *const NSTouchBarItemIdentifierTextList =
 
 - (void) _continuousSpellCheckWithInvalidatedRange: (NSRange) range;
 - (void) _continuousSpellCheck;
+- (void) _registerAttributesUndoForRange: (NSRange) range;
 @end
 
 @interface _NSFindPanelController : NSObject
@@ -667,6 +672,7 @@ static NSArray *NSTextViewFitRangesToLength(NSArray *ranges, NSUInteger textLeng
             NS_EXTRA(NSTextView, self)->_ownsTextStorage = NO;
         }
         NS_EXTRA(NSTextView, self)->_textStorage = [[NS_EXTRA(NSTextView, self)->_textContainer layoutManager] textStorage];
+        [self _updateTextKit2ObjectsForReplacedContainer];
     }
 }
 
@@ -1113,6 +1119,14 @@ static NSArray *NSTextViewFitRangesToLength(NSArray *ranges, NSUInteger textLeng
     [NS_EXTRA(NSTextView, self)->_backgroundColor setFill];
     NSRectFill(rect);
 
+    if ([self _drawTextWithTextLayoutManagerInRect: rect usingViewport: NO]) {
+        if (turnedOn)
+            [[self graphicsStyle] drawTextViewInsertionPointInRect: rect
+                                                             color: color];
+        CGContextRestoreGState(context);
+        return;
+    }
+
     glyphRect.origin.x -= NS_EXTRA(NSTextView, self)->_textContainerInset.width;
     glyphRect.origin.y -= NS_EXTRA(NSTextView, self)->_textContainerInset.height;
 
@@ -1142,6 +1156,9 @@ static NSArray *NSTextViewFitRangesToLength(NSArray *ranges, NSUInteger textLeng
 - (NSRect) _viewRectForCharacterRange: (NSRange) range {
     NSPoint origin = [self textContainerOrigin];
     NSRect result;
+
+    if ([self _textLayoutManagerViewRect: &result forCharacterRange: range])
+        return result;
 
     if (range.length == 0) {
         if (range.location >= [NS_EXTRA(NSTextView, self)->_textStorage length]) {
@@ -2735,9 +2752,10 @@ typedef NS_ENUM(NSInteger, NSTextViewKillKind) {
     return result;
 }
 
-// Add attributes with undo support
-- (void) _addAttributes: (NSDictionary *) attributes range: (NSRange) range {
-    // An empty range changes nothing, so there is nothing to record for undo.
+// Records the attributes of the range for undo, as one step; call it before changing them. An empty range changes nothing,
+// so there is nothing to record (recording asks the storage for attributes at the start of the range, which an empty storage
+// does not have).
+- (void) _registerAttributesUndoForRange: (NSRange) range {
     if (NS_EXTRA(NSTextView, self)->_allowsUndo && self.undoManager && range.length > 0) {
         [self breakUndoCoalescing];
 
@@ -2748,6 +2766,11 @@ typedef NS_ENUM(NSInteger, NSTextViewKillKind) {
         [[self.undoManager prepareWithInvocationTarget: undoSetAttributes]
                 undoRedo: self.textStorage];
     }
+}
+
+// Add attributes with undo support
+- (void) _addAttributes: (NSDictionary *) attributes range: (NSRange) range {
+    [self _registerAttributesUndoForRange: range];
     [[self textStorage] addAttributes: attributes range: range];
 }
 
@@ -2762,17 +2785,7 @@ typedef NS_ENUM(NSInteger, NSTextViewKillKind) {
 
 // Remove attributes with undo support
 - (void) _removeAttribute: (NSString *) key range: (NSRange) range {
-    // An empty range changes nothing, so there is nothing to record for undo.
-    if (NS_EXTRA(NSTextView, self)->_allowsUndo && self.undoManager && range.length > 0) {
-        [self breakUndoCoalescing];
-
-        NSUndoSetAttributes *undoSetAttributes = [[[NSUndoSetAttributes alloc]
-                initWithAffectedRange: range
-                        layoutManager: self.layoutManager
-                          undoManager: self.undoManager] autorelease];
-        [[self.undoManager prepareWithInvocationTarget: undoSetAttributes]
-                undoRedo: self.textStorage];
-    }
+    [self _registerAttributesUndoForRange: range];
     [[self textStorage] removeAttribute: key range: range];
 }
 
@@ -3014,29 +3027,27 @@ typedef NS_ENUM(NSInteger, NSTextViewKillKind) {
     }
 }
 
+// Sets the alignment of the paragraph styles in the range, each on a copy of its own style: lists, indents and spacing of a
+// paragraph stay as they are. An empty range (the empty last paragraph) has no style to change, so only the typing attributes
+// get the alignment.
 - (void) _setAlignment: (NSTextAlignment) alignment range: (NSRange) range {
-    NSMutableParagraphStyle *style = nil;
+    NSTextStorage *storage = [self textStorage];
 
-    if ([[self textStorage] length] > 0)
-        style = [[[[self textStorage] attribute: NSParagraphStyleAttributeName
-                                        atIndex: range.location
-                                 effectiveRange: NULL] mutableCopy]
-                autorelease];
-
-    if (style == nil)
-        style = [[[NSParagraphStyle defaultParagraphStyle] mutableCopy]
-                autorelease];
-
-    [style setAlignment: alignment];
-
-    [self _addAttribute: NSParagraphStyleAttributeName
-                  value: style
-                  range: range];
+    if (range.length > 0) {
+        [self _registerAttributesUndoForRange: range];
+        [storage setAlignment: alignment range: range];
+    }
 
     // This method is always been called with the selected range - so update the
     // typing attributes with that
-    NSMutableDictionary *attributes =
-            [[[self typingAttributes] mutableCopy] autorelease];
+    NSMutableDictionary *attributes = [[[self typingAttributes] mutableCopy] autorelease];
+    if (attributes == nil) {
+        attributes = [NSMutableDictionary dictionary];
+    }
+    NSParagraphStyle *typingStyle = [attributes objectForKey: NSParagraphStyleAttributeName];
+    NSMutableParagraphStyle *style =
+            [[(typingStyle ? typingStyle : [NSParagraphStyle defaultParagraphStyle]) mutableCopy] autorelease];
+    [style setAlignment: alignment];
     [attributes setObject: style forKey: NSParagraphStyleAttributeName];
     [self setTypingAttributes: attributes];
 }
@@ -3188,41 +3199,40 @@ typedef NS_ENUM(NSInteger, NSTextViewKillKind) {
             return;
         }
 
-        if (![self shouldChangeTextInRange: range replacementString: nil]) {
-            return;
-        }
-
-        int nextCharIndex = range.location;
-        int maxCharIndex = NSMaxRange(range);
-
-        // Get each block of font attribute and switch to the font using the one
-        // converted by the sender
-        [NS_EXTRA(NSTextView, self)->_textStorage beginEditing];
-
-        while (nextCharIndex <= maxCharIndex) {
-            NSRange effectiveRange = NSMakeRange(0, 0);
-
-            NSFont *font = [NS_EXTRA(NSTextView, self)->_textStorage attribute: NSFontAttributeName
-                                           atIndex: nextCharIndex
-                                    effectiveRange: &effectiveRange];
-            font = [sender convertFont: font];
-            if (font) {
-                NSRange changeRange =
-                        NSIntersectionRange(effectiveRange, range);
-                [NS_EXTRA(NSTextView, self)->_textStorage addAttribute: NSFontAttributeName
-                                     value: font
-                                     range: changeRange];
+        // A caret has no text to change: only the typing attributes below.
+        if (range.length > 0) {
+            if (![self shouldChangeTextInRange: range replacementString: nil]) {
+                return;
             }
-            if (effectiveRange.location != NSNotFound &&
-                effectiveRange.length > 0) {
-                nextCharIndex = NSMaxRange(effectiveRange);
-            } else {
-                nextCharIndex++;
+
+            // Convert before editing, so that nothing is recorded for undo or reported when no run converts.
+            NSMutableArray *changes = [NSMutableArray array];
+            [NS_EXTRA(NSTextView, self)->_textStorage
+                    enumerateAttribute: NSFontAttributeName
+                               inRange: range
+                               options: 0
+                            usingBlock: ^(id value, NSRange runRange, BOOL *stop) {
+                                NSFont *font = [sender convertFont: value];
+                                if (font) {
+                                    [changes addObject: @[ [NSValue valueWithRange: runRange], font ]];
+                                }
+                            }];
+
+            if ([changes count] > 0) {
+                // One undo step for the whole change.
+                [self _registerAttributesUndoForRange: range];
+                [NS_EXTRA(NSTextView, self)->_textStorage beginEditing];
+                for (NSArray *change in changes) {
+                    [NS_EXTRA(NSTextView, self)->_textStorage
+                            addAttribute: NSFontAttributeName
+                                   value: change[1]
+                                   range: [change[0] rangeValue]];
+                }
+                [NS_EXTRA(NSTextView, self)->_textStorage endEditing];
+
+                [self didChangeText];
             }
         }
-        [NS_EXTRA(NSTextView, self)->_textStorage endEditing];
-
-        [self didChangeText];
     }
     NSFont *font = [[self typingAttributes] objectForKey: NSFontAttributeName];
     if (font) {
@@ -3236,70 +3246,71 @@ typedef NS_ENUM(NSInteger, NSTextViewKillKind) {
     }
 }
 
-// making changes to textstorage attributes seems to wipe out the selection in
-// this codebase, the setSelectedRange calls shouldn't be neccessary
-- (void) alignCenter: sender {
-    NSRange range = [self rangeForUserParagraphAttributeChange];
-    if (range.location == NSNotFound) {
+// Aligns the paragraphs of the selection; plain text has one style for the whole text.
+- (void) _alignSelectedParagraphs: (NSTextAlignment) alignment {
+    if ([self rangeForUserParagraphAttributeChange].location == NSNotFound) {
         return;
     }
-    [self _setAlignment: NSCenterTextAlignment
-                  range: [self _rangeForSelectedParagraph]];
-    [self setSelectedRange: range];
+    [self setAlignment: alignment range: [self _rangeForSelectedParagraph]];
+}
+
+- (void) alignCenter: sender {
+    [self _alignSelectedParagraphs: NSCenterTextAlignment];
 }
 
 - (void) alignLeft: sender {
-    NSRange range = [self rangeForUserParagraphAttributeChange];
-    if (range.location == NSNotFound) {
-        return;
-    }
-    [self _setAlignment: NSLeftTextAlignment
-                  range: [self _rangeForSelectedParagraph]];
-    [self setSelectedRange: range];
+    [self _alignSelectedParagraphs: NSLeftTextAlignment];
 }
 
 - (void) alignRight: sender {
-    NSRange range = [self rangeForUserParagraphAttributeChange];
-    if (range.location == NSNotFound) {
-        return;
-    }
-    [self _setAlignment: NSRightTextAlignment
-                  range: [self _rangeForSelectedParagraph]];
-    [self setSelectedRange: range];
+    [self _alignSelectedParagraphs: NSRightTextAlignment];
 }
 
 - (void) alignJustified: sender {
-    NSRange range = [self rangeForUserParagraphAttributeChange];
-    if (range.location == NSNotFound) {
-        return;
-    }
-    [self _setAlignment: NSJustifiedTextAlignment
-                  range: [self _rangeForSelectedParagraph]];
-    [self setSelectedRange: range];
+    [self _alignSelectedParagraphs: NSJustifiedTextAlignment];
 }
 
+// Toggles the underline: the first character of the selection decides, as on macOS 26.7.3 and 10.14.4 (a selection that
+// starts underlined loses the underline as a whole, one that starts plain is underlined as a whole, mixed ones included).
+// A caret has no characters, so it toggles the typing attributes only, from their current underline.
 - (void) underline: sender {
     NSRange range = [self rangeForUserCharacterAttributeChange];
 
     if (range.location == NSNotFound) {
         return;
     }
-    id underline = [NS_EXTRA(NSTextView, self)->_textStorage attribute: NSUnderlineStyleAttributeName
-                                   atIndex: range.location
-                            effectiveRange: NULL];
-    if (underline) {
-        [self _removeAttribute: NSUnderlineStyleAttributeName range: range];
-    } else {
-        [self _addAttribute: NSUnderlineStyleAttributeName
-                      value: [NSNumber numberWithInt: NSUnderlineStyleSingle]
-                      range: range];
-    }
-    [self setSelectedRange: range];
 
-    NSMutableDictionary *attributes =
-            [[[self typingAttributes] mutableCopy] autorelease];
-    [attributes setObject: [NSNumber numberWithInt: NSUnderlineStyleSingle]
-                   forKey: NSUnderlineStyleAttributeName];
+    BOOL startsUnderlined;
+    if (range.length == 0) {
+        startsUnderlined = [[[self typingAttributes] objectForKey: NSUnderlineStyleAttributeName] integerValue] != 0;
+    } else {
+        startsUnderlined = [[NS_EXTRA(NSTextView, self)->_textStorage attribute: NSUnderlineStyleAttributeName
+                                                                     atIndex: range.location
+                                                              effectiveRange: NULL] integerValue] != 0;
+
+        if (![self shouldChangeTextInRange: range replacementString: nil]) {
+            return;
+        }
+        if (startsUnderlined) {
+            [self _removeAttribute: NSUnderlineStyleAttributeName range: range];
+        } else {
+            [self _addAttribute: NSUnderlineStyleAttributeName
+                          value: [NSNumber numberWithInt: NSUnderlineStyleSingle]
+                          range: range];
+        }
+        [self didChangeText];
+    }
+
+    NSMutableDictionary *attributes = [[[self typingAttributes] mutableCopy] autorelease];
+    if (attributes == nil) {
+        attributes = [NSMutableDictionary dictionary];
+    }
+    if (startsUnderlined) {
+        [attributes removeObjectForKey: NSUnderlineStyleAttributeName];
+    } else {
+        [attributes setObject: [NSNumber numberWithInt: NSUnderlineStyleSingle]
+                       forKey: NSUnderlineStyleAttributeName];
+    }
     [self setTypingAttributes: attributes];
 }
 
@@ -3696,8 +3707,10 @@ typedef NS_ENUM(NSInteger, NSTextViewKillKind) {
         gRange = [layoutManager glyphRangeForTextContainer: [self textContainer]];
 
     [self drawViewBackgroundInRect: rect];
-    [layoutManager drawBackgroundForGlyphRange: gRange atPoint: origin];
-    [layoutManager drawGlyphsForGlyphRange: gRange atPoint: origin];
+    if (![self _drawTextWithTextLayoutManagerInRect: rect usingViewport: YES]) {
+        [layoutManager drawBackgroundForGlyphRange: gRange atPoint: origin];
+        [layoutManager drawGlyphsForGlyphRange: gRange atPoint: origin];
+    }
     if ([self shouldDrawInsertionPoint]) {
         [self updateInsertionPointStateAndRestartTimer: NO];
         [self drawInsertionPointInRect: NS_EXTRA(NSTextView, self)->_insertionPointRect
@@ -3812,7 +3825,8 @@ typedef NS_ENUM(NSInteger, NSTextViewKillKind) {
     } else {
         // Plain drag: the press point is the anchor, same as before.
         anchor = firstRange.location;
-        selection = NSUnionRange(firstRange, lastRange);
+        // lastRange is not set yet: the press alone is the selection.
+        selection = firstRange;
         [self setSelectedRange: selection affinity: affinity stillSelecting: YES];
     }
 
@@ -5284,15 +5298,7 @@ enum {
     if (range.length > 0) {
         if (![self shouldChangeTextInRange: range replacementString: nil])
             return;
-        if (NS_EXTRA(NSTextView, self)->_allowsUndo && self.undoManager) {
-            [self breakUndoCoalescing];
-            NSUndoSetAttributes *undoSetAttributes = [[[NSUndoSetAttributes alloc]
-                    initWithAffectedRange: range
-                            layoutManager: self.layoutManager
-                              undoManager: self.undoManager] autorelease];
-            [[self.undoManager prepareWithInvocationTarget: undoSetAttributes]
-                    undoRedo: storage];
-        }
+        [self _registerAttributesUndoForRange: range];
         [storage setBaseWritingDirection: direction range: range];
         [self didChangeText];
     }

@@ -631,6 +631,52 @@ NSBitmapImageRepPropertyKey NSImageCurrentFrame = @"NSImageCurrentFrame";
     return self;
 }
 
+// A copy is an independent object (NSCopying): -dealloc releases the CGImage and the colour space and frees the planes
+// it owns, so the copy takes its own reference to the first two and its own copy of the pixel data. -[NSImageRep
+// copyWithZone:] is NSCopyObject, which would leave both reps pointing at the same objects and buffers.
+- copyWithZone: (NSZone *) zone {
+    NSBitmapImageRep *result = [super copyWithZone: zone];
+
+    NS_EXTRA_COPY(NSBitmapImageRep, result, self);
+    CGImageRetain(NS_EXTRA(NSBitmapImageRep, result)->_cgImage);
+    [NS_EXTRA(NSBitmapImageRep, result)->_colorSpace retain];
+
+    unsigned char **planes = NS_EXTRA(NSBitmapImageRep, self)->_bitmapPlanes;
+
+    // The pixels are copied even when the original only borrows them (freeWhenDone NO): the caller may free them.
+    NS_EXTRA(NSBitmapImageRep, result)->_bitmapPlanes = NULL;
+    NS_EXTRA(NSBitmapImageRep, result)->_freeWhenDone = YES;
+    if (planes != NULL) {
+        int i, numberOfPlanes = [self numberOfPlanes];
+        BOOL overflow = _pixelsHigh != 0 && (size_t) _bytesPerRow > SIZE_MAX / (size_t) _pixelsHigh;
+        size_t planeLength = overflow ? 0 : (size_t) _bytesPerRow * (size_t) _pixelsHigh;
+        BOOL failed;
+
+        NS_EXTRA(NSBitmapImageRep, result)->_bitmapPlanes = NSZoneCalloc(NULL, numberOfPlanes, sizeof(unsigned char *));
+        failed = NS_EXTRA(NSBitmapImageRep, result)->_bitmapPlanes == NULL && numberOfPlanes > 0;
+        for (i = 0; !failed && i < numberOfPlanes; i++) {
+            // A plane that is not allocated yet stays so; the copy allocates it on first use, like the original.
+            if (planes[i] == NULL || (planeLength == 0 && !overflow))
+                continue;
+            unsigned char *copied = overflow ? NULL : NSZoneMalloc(NULL, planeLength);
+            if (copied == NULL) {
+                failed = YES;
+                break;
+            }
+            memcpy(copied, planes[i], planeLength);
+            NS_EXTRA(NSBitmapImageRep, result)->_bitmapPlanes[i] = copied;
+        }
+        if (failed) {
+            // Raised as -_allocateOwnedPlanes does; -copy callers do not expect nil.
+            [result release];
+            [NSException raise: NSMallocException
+                        format: @"NSBitmapImageRep: cannot allocate %llu bytes of pixel data for a copy",
+                                overflow ? ULLONG_MAX : (unsigned long long) planeLength * numberOfPlanes];
+        }
+    }
+    return result;
+}
+
 - (void) dealloc {
     if (NS_EXTRA_ALLOCATED(NSBitmapImageRep, self)) {
         if (NS_EXTRA(NSBitmapImageRep, self)->_freeWhenDone) {
@@ -873,17 +919,12 @@ NSBitmapImageRepPropertyKey NSImageCurrentFrame = @"NSImageCurrentFrame";
     } else {
         int maxValue = (1 << [self bitsPerSample]) - 1;
 
+        // -setPixel: takes samples in their order in the bitmap, on any host;
+        // reversing them on little endian hosts stored ABGR where -colorAtX:y: reads RGBA.
         for (i = 0; i < numberOfComponents; i++) {
-#ifdef __LITTLE_ENDIAN__
-            pixels[i] =
-                    MAX(0, MIN(maxValue,
-                               (int) (components[(numberOfComponents - 1) - i] *
-                                      maxValue))); // clamp just in case
-#else
             pixels[i] = MAX(
                     0, MIN(maxValue, (int) (components[i] *
                                             maxValue))); // clamp just in case
-#endif
         }
     }
 
@@ -1182,6 +1223,19 @@ NSBitmapImageRepPropertyKey NSImageCurrentFrame = @"NSImageCurrentFrame";
     }
     if (_bitmapFormat & NSFloatingPointSamplesBitmapFormat)
         result |= kCGBitmapFloatComponents;
+
+    // Samples of 16 and 32 bits are stored (and read by -getPixel:atX:y:) in host byte order, which the default byte
+    // order of an image does not say. The planes of a rep made from an image are a copy of its bytes (see
+    // -createBitmapIfNeeded), so they keep that image's byte order.
+    size_t bitsPerSample = _bitsPerSample ? _bitsPerSample : (_samplesPerPixel ? _bitsPerPixel / _samplesPerPixel : 0);
+    if (bitsPerSample == 16 || bitsPerSample == 32) {
+        CGImageRef source = NS_EXTRA(NSBitmapImageRep, self)->_cgImage;
+
+        if (source != NULL)
+            result |= CGImageGetBitmapInfo(source) & kCGBitmapByteOrderMask;
+        else
+            result |= bitsPerSample == 16 ? kCGBitmapByteOrder16Host : kCGBitmapByteOrder32Host;
+    }
 
     return result;
 }

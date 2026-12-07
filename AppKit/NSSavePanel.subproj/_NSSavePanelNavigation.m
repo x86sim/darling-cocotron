@@ -3,6 +3,9 @@
 #import <AppKit/NSApplication.h>
 #import <AppKit/NSButton.h>
 #import <AppKit/NSColor.h>
+#import <AppKit/NSGraphics.h>
+#import <AppKit/NSImage.h>
+#import <AppKit/NSTextFieldCell.h>
 #import <AppKit/NSEvent.h>
 #import <AppKit/NSLayoutConstraint.h>
 #import <AppKit/NSMenuItem.h>
@@ -16,6 +19,8 @@
 #import <objc/runtime.h>
 
 static const char navigationKey;
+static const char delegateEnabledCacheKey;
+static const char delegateCacheOwnerKey;
 
 static const CGFloat contentWidth = 660, contentHeight = 460;
 static const CGFloat sidebarWidth = 150, margin = 16, gap = 12;
@@ -23,6 +28,53 @@ static const CGFloat sidebarWidth = 150, margin = 16, gap = 12;
 // The sidebar's table: a source list, whose selected row is a soft gray band
 // with the text staying dark, on a light gray background, as in macOS's panels.
 @interface _NSSavePanelSidebarTableView : NSTableView
+@end
+
+// A sidebar row: the place's icon, then its name.
+@interface _NSSavePanelSidebarCell : NSTextFieldCell {
+    NSImage *_icon;
+}
+- (void) setIcon: (NSImage *) icon;
+@end
+
+@implementation _NSSavePanelSidebarCell
+static const CGFloat sidebarIconSize = 16, sidebarIconInset = 6, sidebarIconGap = 6;
+// A text cell insets its text by 2 points; the title starts sidebarIconGap after the icon, not 2 more.
+static const CGFloat sidebarTextCellInset = 2;
+
+- (void) setIcon: (NSImage *) icon {
+    [icon retain];
+    [_icon release];
+    _icon = icon;
+}
+
+- (id) copyWithZone: (NSZone *) zone {
+    _NSSavePanelSidebarCell *copy = [super copyWithZone: zone];
+    copy->_icon = [_icon retain];
+    return copy;
+}
+
+- (void) dealloc {
+    [_icon release];
+    [super dealloc];
+}
+
+- (void) drawInteriorWithFrame: (NSRect) frame inView: (NSView *) view {
+    if (_icon != nil) {
+        NSRect iconRect = NSMakeRect(NSMinX(frame) + sidebarIconInset,
+                                     floor(NSMidY(frame) - sidebarIconSize / 2), sidebarIconSize, sidebarIconSize);
+        [_icon drawInRect: iconRect
+                 fromRect: NSZeroRect
+                operation: NSCompositeSourceOver
+                 fraction: 1.0
+           respectFlipped: YES
+                    hints: nil];
+        CGFloat taken = sidebarIconInset + sidebarIconSize + sidebarIconGap - sidebarTextCellInset;
+        frame.origin.x += taken;
+        frame.size.width -= taken;
+    }
+    [super drawInteriorWithFrame: frame inView: view];
+}
 @end
 
 @implementation _NSSavePanelSidebarTableView
@@ -215,8 +267,9 @@ static NSTextField *makeLabel(NSString *text, NSRect frame) {
     _forwardButton = [[[NSButton alloc]
             initWithFrame: NSMakeRect(listX + 32, top - rowHeight, 30, rowHeight)]
             autorelease];
-    [_backButton setTitle: @"<"];
-    [_forwardButton setTitle: @">"];
+    // Chevrons, as the public back and forward template images draw them.
+    [_backButton setImage: [NSImage imageNamed: NSImageNameGoBackTemplate]];
+    [_forwardButton setImage: [NSImage imageNamed: NSImageNameGoForwardTemplate]];
     [_backButton setToolTip: NSLocalizedStringFromTableInBundle(
                                      @"Back", nil, bundle,
                                      @"The back button of a file panel")];
@@ -224,7 +277,10 @@ static NSTextField *makeLabel(NSString *text, NSRect frame) {
                                         @"Forward", nil, bundle,
                                         @"The forward button of a file panel")];
     for (NSButton *button in @[ _backButton, _forwardButton ]) {
+        // A new button is titled "Button"; these show only their image.
+        [button setTitle: @""];
         [button setBezelStyle: NSRoundedBezelStyle];
+        [button setImagePosition: NSImageOnly];
         [button setTarget: self];
         [button setAutoresizingMask: NSViewMinYMargin];
         [content addSubview: button];
@@ -279,7 +335,10 @@ static NSTextField *makeLabel(NSString *text, NSRect frame) {
     [_list setDoubleAction: @selector(_listDoubleClicked:)];
 
     // the sidebar
-    _places = [[self _favoritePlaces] retain];
+    // mutable, to keep each place's icon once it is looked up
+    _places = [[NSMutableArray alloc] init];
+    for (NSDictionary *place in [self _favoritePlaces])
+        [(NSMutableArray *) _places addObject: [NSMutableDictionary dictionaryWithDictionary: place]];
     NSScrollView *sidebarScroll = [[[NSScrollView alloc]
             initWithFrame: NSMakeRect(0, 0, sidebarWidth, contentHeight)]
             autorelease];
@@ -292,6 +351,7 @@ static NSTextField *makeLabel(NSString *text, NSRect frame) {
     NSTableColumn *placeColumn =
             [[[NSTableColumn alloc] initWithIdentifier: @"place"] autorelease];
     [placeColumn setWidth: sidebarWidth];
+    [placeColumn setDataCell: [[[_NSSavePanelSidebarCell alloc] initTextCell: @""] autorelease]];
     [placeColumn setEditable: NO];
     [_sidebar addTableColumn: placeColumn];
     [_sidebar setHeaderView: nil];
@@ -467,7 +527,7 @@ static CGFloat accessoryAreaBottom(void) {
 }
 
 - (void) _toggleAccessory: (id) sender {
-    [self setAccessoryViewDisclosed: [(NSButton *) sender state] == NSOnState];
+    [self setAccessoryViewDisclosed: !_accessoryDisclosed];
 }
 
 // The "Options" button of an open panel that has an accessory view.
@@ -480,7 +540,8 @@ static CGFloat accessoryAreaBottom(void) {
                                           @"Options", nil, [NSBundle bundleForClass: [NSSavePanel class]],
                                           @"The button of an open panel that discloses its accessory view")];
         [_optionsButton setBezelStyle: NSRoundedBezelStyle];
-        [_optionsButton setButtonType: NSPushOnPushOffButton];
+        // A momentary push button: an "on" state would draw it as the default button, and the default is the Open button.
+        [_optionsButton setButtonType: NSMomentaryPushInButton];
         [_optionsButton setTarget: self];
         [_optionsButton setAction: @selector(_toggleAccessory:)];
         [_optionsButton setAutoresizingMask: NSViewMaxXMargin | NSViewMaxYMargin];
@@ -488,7 +549,8 @@ static CGFloat accessoryAreaBottom(void) {
     }
     if (_optionsButton != nil) {
         [_optionsButton setHidden: !wanted];
-        [_optionsButton setState: _accessoryDisclosed ? NSOnState : NSOffState];
+        // A click moves the button to its next state whatever its type; the panel keeps the disclosure state itself.
+        [_optionsButton setState: NSOffState];
     }
 }
 
@@ -565,12 +627,32 @@ static CGFloat accessoryAreaBottom(void) {
 
 #pragma mark - Which entries can be selected
 
-- (BOOL) _isEnabledURL: (NSURL *) url isDirectory: (BOOL) isDirectory {
-    BOOL enabled = [_panel _canSelectURL: url isDirectory: isDirectory];
+- (BOOL) _cachedDelegateAllowsURL: (NSURL *) url {
     id delegate = [_panel delegate];
-    if (enabled && [delegate respondsToSelector: @selector(panel:shouldEnableURL:)])
-        enabled = [delegate panel: _panel shouldEnableURL: url];
-    return enabled;
+    if (![delegate respondsToSelector: @selector(panel:shouldEnableURL:)])
+        return YES;
+    NSMutableDictionary *cache = objc_getAssociatedObject(self, &delegateEnabledCacheKey);
+    NSValue *owner = objc_getAssociatedObject(self, &delegateCacheOwnerKey);
+    if (cache == nil || owner == nil || [owner pointerValue] != (const void *) delegate) {
+        cache = [NSMutableDictionary dictionary];
+        objc_setAssociatedObject(self, &delegateEnabledCacheKey, cache,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(self, &delegateCacheOwnerKey,
+                                 [NSValue valueWithPointer: delegate],
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    NSNumber *cached = [cache objectForKey: url];
+    if (cached != nil)
+        return [cached boolValue];
+    BOOL allowed = [delegate panel: _panel shouldEnableURL: url];
+    [cache setObject: [NSNumber numberWithBool: allowed] forKey: url];
+    return allowed;
+}
+
+- (BOOL) _isEnabledURL: (NSURL *) url isDirectory: (BOOL) isDirectory {
+    if (![_panel _canSelectURL: url isDirectory: isDirectory])
+        return NO;
+    return [self _cachedDelegateAllowsURL: url];
 }
 
 #pragma mark - The directory
@@ -639,6 +721,10 @@ static CGFloat accessoryAreaBottom(void) {
 
 - (void) reloadList {
     _clickCountOffset = _lastClickCount;
+    objc_setAssociatedObject(self, &delegateEnabledCacheKey, nil,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(self, &delegateCacheOwnerKey, nil,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     NSString *directory = [_panel directory];
     [_source setRootURL: [directory length] > 0
                                  ? [NSURL fileURLWithPath: directory isDirectory: YES]
@@ -715,6 +801,10 @@ static CGFloat accessoryAreaBottom(void) {
 
 - (void) panelDidEnd {
     _shown = NO;
+    objc_setAssociatedObject(self, &delegateEnabledCacheKey, nil,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(self, &delegateCacheOwnerKey, nil,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [_notifiedDirectory release];
     _notifiedDirectory = nil;
 }
@@ -756,8 +846,8 @@ static CGFloat accessoryAreaBottom(void) {
     if ([_list numberOfSelectedRows] != 1)
         return nil;
     NSURL *url = [_list itemAtRow: [_list selectedRow]];
-    if ([_source isDirectoryEntry: url] && [_source isEnabledEntry: url] &&
-        ![[NSWorkspace sharedWorkspace] isFilePackageAtPath: [url path]])
+    if ([_source isDirectoryEntry: url] && ![_panel _packageAtURL: url] &&
+        [self _isEnabledURL: url isDirectory: YES])
         return url;
     return nil;
 }
@@ -767,10 +857,10 @@ static CGFloat accessoryAreaBottom(void) {
     if (row < 0)
         return;
     NSURL *url = [_list itemAtRow: row];
-    if (![_source isEnabledEntry: url])
+    BOOL isDir = [_source isDirectoryEntry: url];
+    if (![self _isEnabledURL: url isDirectory: isDir])
         return;
-    if ([_source isDirectoryEntry: url] &&
-        ![[NSWorkspace sharedWorkspace] isFilePackageAtPath: [url path]])
+    if (isDir && ![_panel _packageAtURL: url])
         [_panel setDirectory: [url path]];
     else
         [_panel _selectFile: self];
@@ -884,12 +974,14 @@ static CGFloat accessoryAreaBottom(void) {
     [_panel setDirectory: path];
     if (selectName != nil) {
         NSArray *entries = [_source entries];
-        for (NSUInteger i = 0; i < [entries count]; i++)
-            if ([[[entries objectAtIndex: i] lastPathComponent]
-                        isEqual: selectName] &&
-                [_source isEnabledEntry: [entries objectAtIndex: i]])
+        for (NSUInteger i = 0; i < [entries count]; i++) {
+            NSURL *entry = [entries objectAtIndex: i];
+            if ([[entry lastPathComponent] isEqual: selectName] &&
+                [self _isEnabledURL: entry
+                        isDirectory: [_source isDirectoryEntry: entry]])
                 [_list selectRowIndexes: [NSIndexSet indexSetWithIndex: i]
                    byExtendingSelection: NO];
+        }
     }
 }
 
@@ -947,6 +1039,16 @@ static CGFloat accessoryAreaBottom(void) {
 {
     if (tableView == _sidebar) {
         [cell setTextColor: [NSColor blackColor]];
+        NSMutableDictionary *place = [_places objectAtIndex: row];
+        NSImage *icon = [place objectForKey: @"icon"];
+        if (icon == nil) {
+            NSString *path = [place objectForKey: @"path"];
+            icon = [path isEqualToString: NSHomeDirectory()] ? [NSImage imageNamed: NSImageNameHomeTemplate]
+                                                              : [[NSWorkspace sharedWorkspace] iconForFile: path];
+            if (icon != nil)
+                [place setObject: icon forKey: @"icon"];
+        }
+        [(_NSSavePanelSidebarCell *) cell setIcon: icon];
     }
 }
 
@@ -961,7 +1063,7 @@ static CGFloat accessoryAreaBottom(void) {
 #pragma mark - The list
 
 - (BOOL) outlineView: (NSOutlineView *) outlineView shouldSelectItem: (NSURL *) url {
-    return [_source isEnabledEntry: url];
+    return [self _isEnabledURL: url isDirectory: [_source isDirectoryEntry: url]];
 }
 
 - (void) outlineView: (NSOutlineView *) outlineView
@@ -969,7 +1071,8 @@ static CGFloat accessoryAreaBottom(void) {
           forTableColumn: (NSTableColumn *) column
                     item: (NSURL *) url
 {
-    [cell setEnabled: [_source isEnabledEntry: url]];
+    [cell setEnabled: [self _isEnabledURL: url
+                              isDirectory: [_source isDirectoryEntry: url]]];
 }
 
 - (void) outlineViewSelectionDidChange: (NSNotification *) notification {

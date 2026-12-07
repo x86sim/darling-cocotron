@@ -270,6 +270,7 @@ set(AppKit_sources
 	NSTextView.subproj/NSLayoutManager+AppKit.m
 	NSTextView.subproj/NSTextViewSharedData.m
 	NSTextView.subproj/NSTextKit2.m
+	NSTextSelection.m
 	NSTextView.subproj/NSSubTextStorage.m
 	NSTextView.subproj/NSArray+NSRangeSearch.m
 	NSTextView.subproj/NSRulerMarker+NSTextExtensions.m
@@ -452,13 +453,16 @@ set(AppKit_sources
 	NSAccessibilityProtocols.m
 	NSAppearance.m
 	NSAccessibilityCustomAction.m
+	NSAccessibilityCustomRotor.m
 	NSAccessibilityElement.m
 	NSAccessibilityRemoteUIElement.m
 	NSKeyValueBinding.m
 	NSCandidateListTouchBarItem.m
 	NSTouchBarItem.m
+	NSTextContent.m
 	NSInspectorBarItemIdentifiers.m
 	NSSpeechSynthesizer.m
+	NSButtonTouchBarItem.m
 	NSCustomTouchBarItem.m
 	NSGestureRecognizer.m
 	NSClickGestureRecognizer.m
@@ -467,6 +471,7 @@ set(AppKit_sources
 	NSFilePromiseReceiver.m
 	NSGroupTouchBarItem.m
 	NSKeyBindingManager.m
+	NSMediaLibraryBrowserController.m
 	NSPasteboardItem.m
 	NSPasteboardSupport.m
 	NSPopoverTouchBarItem.m
@@ -499,6 +504,7 @@ set(AppKit_sources
 	NSPressureConfiguration.m
 	NSPulseGestureRecognizer.m
 	NSStoryboard.m
+	NSStoryboardSegue.m
 	NSTokenAttachment.m
 	NSTouchDevice.m
 	NSTouchDevice.m
@@ -532,6 +538,8 @@ set(AppKit_resources
 
 	StandardKeyBindings.keyBindings NSKeyboardBinding/StandardKeyBindings.keybindings
 
+	AquaGuideRules.plist AquaGuideRules.plist
+
 	NSRulerMarkerTab.tiff NSRulerMarkerTab.tiff
 	NSBrowserCellArrow.tiff NSBrowserCellArrow.tiff
 	NSPopUpButtonCellPopUp.tiff NSPopUpButtonCellPopUp.tiff
@@ -560,6 +568,9 @@ set(AppKit_resources
 	NSTrashEmpty.png SystemImages/NSTrashEmpty.png
 	NSTrashFull.png SystemImages/NSTrashFull.png
 	NSUser.png SystemImages/NSUser.png
+	NSInfo.pdf NSInfo.pdf
+	NSAdvanced.pdf NSAdvanced.pdf
+	NSPreferencesGeneral.pdf NSPreferencesGeneral.pdf
 	application-x-executable.png SystemImages/application-x-executable.png
 	application-x-generic.png SystemImages/application-x-generic.png
 	audio-x-generic.png SystemImages/audio-x-generic.png
@@ -629,6 +640,22 @@ set(AppKit_resources
 	SystemSymbols/network-wireless-signal-excellent-symbolic.svg SystemSymbols/network-wireless-signal-excellent-symbolic.svg
 	SystemSymbols/preferences-other-symbolic.svg SystemSymbols/preferences-other-symbolic.svg
 	SystemSymbols/view-sort-descending-symbolic.svg SystemSymbols/view-sort-descending-symbolic.svg
+	SystemSymbols/utilities-terminal-symbolic.svg SystemSymbols/utilities-terminal-symbolic.svg
+	SystemSymbols/changes-allow-symbolic.svg SystemSymbols/changes-allow-symbolic.svg
+	SystemSymbols/edit-copy-symbolic.svg SystemSymbols/edit-copy-symbolic.svg
+	SystemSymbols/edit-paste-symbolic.svg SystemSymbols/edit-paste-symbolic.svg
+	SystemSymbols/find-location-symbolic.svg SystemSymbols/find-location-symbolic.svg
+	SystemSymbols/folder-new-symbolic.svg SystemSymbols/folder-new-symbolic.svg
+	SystemSymbols/format-justify-left-symbolic.svg SystemSymbols/format-justify-left-symbolic.svg
+	SystemSymbols/format-text-italic-symbolic.svg SystemSymbols/format-text-italic-symbolic.svg
+	SystemSymbols/format-text-underline-symbolic.svg SystemSymbols/format-text-underline-symbolic.svg
+	SystemSymbols/preferences-system-time-symbolic.svg SystemSymbols/preferences-system-time-symbolic.svg
+	SystemSymbols/text-x-generic-symbolic.svg SystemSymbols/text-x-generic-symbolic.svg
+	SystemSymbols/view-app-grid-symbolic.svg SystemSymbols/view-app-grid-symbolic.svg
+	SystemSymbols/package-x-generic-symbolic.svg SystemSymbols/package-x-generic-symbolic.svg
+	SystemSymbols/system-file-manager-symbolic.svg SystemSymbols/system-file-manager-symbolic.svg
+	SystemSymbols/system-software-install-symbolic.svg SystemSymbols/system-software-install-symbolic.svg
+	SystemSymbols/view-fullscreen-symbolic.svg SystemSymbols/view-fullscreen-symbolic.svg
 	SystemSymbols/COPYING.Adwaita SystemSymbols/COPYING.Adwaita
 
 	SystemSymbols/LICENSE.Tabler SystemSymbols/LICENSE.Tabler
