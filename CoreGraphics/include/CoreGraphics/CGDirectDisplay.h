@@ -10,6 +10,7 @@
 #import <mach/boolean.h>
 
 typedef uint32_t CGDirectDisplayID;
+typedef uint32_t CGDisplayCount;
 typedef uint32_t CGOpenGLDisplayMask;
 typedef double CGRefreshRate;
 typedef int32_t CGDisplayCoord;
@@ -119,6 +120,7 @@ COREGRAPHICS_EXPORT boolean_t CGDisplayModeIsUsableForDesktopGUI(CGDisplayModeRe
 COREGRAPHICS_EXPORT CGSize CGDisplayScreenSize(CGDirectDisplayID display);
 COREGRAPHICS_EXPORT boolean_t CGDisplayIsBuiltin(CGDirectDisplayID display);
 COREGRAPHICS_EXPORT boolean_t CGDisplayIsAsleep(CGDirectDisplayID display);
+COREGRAPHICS_EXPORT boolean_t CGDisplayIsActive(CGDirectDisplayID display);
 COREGRAPHICS_EXPORT double CGDisplayRotation(CGDirectDisplayID display);
 COREGRAPHICS_EXPORT CGColorSpaceRef CGDisplayCopyColorSpace(CGDirectDisplayID display);
 COREGRAPHICS_EXPORT CGImageRef CGDisplayCreateImage(CGDirectDisplayID displayID);

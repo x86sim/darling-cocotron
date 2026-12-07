@@ -19,6 +19,7 @@
 #include <pthread.h>
 #import <CoreGraphics/CGSConnection.h>
 #import <CoreGraphics/CGSWindow.h>
+#include "CGSVirtualHID.h"
 #import <Foundation/NSRaise.h>
 #import <CoreGraphics/CGWindow.h>
 #import <Foundation/NSArray.h>
@@ -39,7 +40,7 @@ const CFStringRef kCGSWindowTitle = CFSTR("WindowTitle");
                        windowID: (CGSWindowID) windowID
 {
     _connection = connection;
-    _nextSurfaceId = 1;
+    atomic_store(&_nextSurfaceId, 1);
     _surfaces = [[NSMutableDictionary alloc] initWithCapacity: 1];
     _windowId = windowID;
     _inputMethodCursorRect = CGRectNull;
@@ -541,15 +542,25 @@ static CGContextRef createContents(size_t width, size_t height) {
     }
 }
 
-- (BOOL) withContents: (void (^)(const void *, size_t, CGSize)) block {
+- (BOOL) withContentsFunction: (void (*)(const void *, size_t, CGSize, void *)) function context: (void *) context {
     @synchronized(self) {
         if (_contents == NULL)
             return NO;
-        block(CGBitmapContextGetData(_contents), CGBitmapContextGetBytesPerRow(_contents),
-              _contentsSize);
+        function(CGBitmapContextGetData(_contents), CGBitmapContextGetBytesPerRow(_contents),
+                 _contentsSize, context);
     }
     return YES;
 }
+
+#ifdef __BLOCKS__
+static void callContentsBlock(const void *bytes, size_t rowBytes, CGSize size, void *context) {
+    ((void (^)(const void *, size_t, CGSize)) context)(bytes, rowBytes, size);
+}
+
+- (BOOL) withContents: (void (^)(const void *, size_t, CGSize)) block {
+    return [self withContentsFunction: callContentsBlock context: (void *) block];
+}
+#endif
 
 
 @end
@@ -1002,6 +1013,10 @@ void _CGSSetWindowEventProc(CGSWindowEventProc proc, void *info)
 // For the backends
 void _CGSPostWindowEvent(CGSWindowEventKind kind, CGSWindowID window, CGRect rect)
 {
+    // The window lost the keyboard focus: the keys and buttons this process holds down on the built-in keyboard
+    // and pointer are released, as the release will go to another window
+    if (kind == kCGSWindowEventDeactivated)
+        _CGSVirtualHIDReleaseAll();
     pthread_mutex_lock(&g_windowEventLock);
     CGSWindowEventProc proc = g_windowEventProc;
     void *info = g_windowEventInfo;

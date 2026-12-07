@@ -242,7 +242,14 @@ NSString *const CAToneMapModeIfSupported = @"ifSupported";
     CGRect oldBounds = NS_EXTRA(CALayer, self)->_bounds;
     BOOL sizeChanged = !CGSizeEqualToSize(oldBounds.size, value.size);
     NS_EXTRA(CALayer, self)->_bounds = value;
-    if (sizeChanged)
+    // QUIRK: a change of the bounds (an origin-only one included) marks the layer as
+    // needing layout when needsLayoutOnGeometryChange is YES (the default), and
+    // not when it is NO, a size change included. Position, anchorPoint,
+    // transform, sublayerTransform and zPosition never do. Not documented.
+    // Evidence: black-box observation on macOS 10.14.4 and 26.7.3 (tier 2),
+    // counting -layoutSublayers calls after each change.
+    // Test: tests/quartzcore-custom-layer-display.m (needsLayoutOnGeometryChange).
+    if (NS_EXTRA(CALayer, self)->_needsLayoutOnGeometryChange)
         [self setNeedsLayout];
     if (sizeChanged && NS_EXTRA(CALayer, self)->_needsDisplayOnBoundsChange)
         [self setNeedsDisplay];
@@ -473,6 +480,10 @@ static BOOL valuesEqual(id a, id b) {
     return NS_EXTRA(CALayer, self)->_contents;
 }
 
+static BOOL isIOSurface(id value) {
+    return value != nil && CFGetTypeID((CFTypeRef) value) == IOSurfaceGetTypeID();
+}
+
 // Whether setting the contents to value, which the layer already has, leaves
 // what is drawn as it is. The renderer draws the same image object without
 // uploading it again, and a surface whose pixels were not written to since
@@ -480,20 +491,40 @@ static BOOL valuesEqual(id a, id b) {
 static BOOL contentsUnchanged(CALayer *layer, id value) {
     if (value != [layer contents])
         return NO;
-    if (value == nil)
-        return YES;
-    if (CFGetTypeID((CFTypeRef) value) != IOSurfaceGetTypeID())
+    if (!isIOSurface(value))
         return YES;
     return [layer _textureContents] == value &&
            IOSurfaceGetSeed((IOSurfaceRef) value) == [layer _textureSeed];
 }
 
+// A layer that shows an IOSurface uses it, as the window server does on macOS, where
+// IOSurfaceIsInUse is true for a surface that is on screen. A process that draws into a
+// pool of surfaces and hands them to a layer (a software compositor) asks
+// IOSurfaceIsInUse before it draws into one again; without the count it rewrites the
+// surface the layer is still showing, and the layer displays the half-drawn frame.
+static void useSurfaceContents(id contents) {
+    if (isIOSurface(contents))
+        IOSurfaceIncrementUseCount((IOSurfaceRef) contents);
+}
+
+static void unuseSurfaceContents(id contents) {
+    if (isIOSurface(contents))
+        IOSurfaceDecrementUseCount((IOSurfaceRef) contents);
+}
+
 - (void) setContents: (id) value {
     if (contentsUnchanged(self, value))
         return;
+    id old = NS_EXTRA(CALayer, self)->_contents;
     value = [value retain];
-    [NS_EXTRA(CALayer, self)->_contents release];
+    // The same object again (a surface written to since it was uploaded) keeps its count.
+    // Publish _contents before releasing old so any re-entrant dealloc sees the new value.
+    if (value != old)
+        useSurfaceContents(value);
     NS_EXTRA(CALayer, self)->_contents = value;
+    if (value != old)
+        unuseSurfaceContents(old);
+    [old release];
     [self _startContextTimer];
 }
 
@@ -560,6 +591,15 @@ static BOOL contentsUnchanged(CALayer *layer, id value) {
     value = [value copy];
     [NS_EXTRA(CALayer, self)->_toneMapMode release];
     NS_EXTRA(CALayer, self)->_toneMapMode = value;
+}
+
+// Stored like the dynamic range: the renderer draws standard dynamic range only.
+- (CGFloat) contentsHeadroom {
+    return NS_EXTRA(CALayer, self)->_contentsHeadroom;
+}
+
+- (void) setContentsHeadroom: (CGFloat) value {
+    NS_EXTRA(CALayer, self)->_contentsHeadroom = value;
 }
 
 - (BOOL) allowsEdgeAntialiasing {
@@ -654,6 +694,8 @@ static BOOL contentsUnchanged(CALayer *layer, id value) {
     NS_EXTRA(CALayer, self)->_maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner |
                                               kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
     NS_EXTRA(CALayer, self)->_allowsGroupOpacity = YES;
+    NS_EXTRA(CALayer, self)->_allowsGroupBlending = YES;
+    NS_EXTRA(CALayer, self)->_needsLayoutOnGeometryChange = YES;
     NS_EXTRA(CALayer, self)->_shadowColor = CGColorCreateGenericRGB(0, 0, 0, 1);
     NS_EXTRA(CALayer, self)->_shadowOpacity = 0;
     NS_EXTRA(CALayer, self)->_shadowRadius = 3;
@@ -810,8 +852,12 @@ static BOOL isOpaqueBlack(CGColorRef color) {
         [w encodeDouble: NS_EXTRA(CALayer, self)->_rasterizationScale forKey: @"rasterizationScale"];
     if (NS_EXTRA(CALayer, self)->_drawsAsynchronously)
         [w encodeBool: YES forKey: @"drawsAsynchronously"];
+    if (!NS_EXTRA(CALayer, self)->_allowsGroupBlending)
+        [w encodeBool: NO forKey: @"allowsGroupBlending"];
     if (NS_EXTRA(CALayer, self)->_needsDisplayOnBoundsChange)
         [w encodeBool: YES forKey: @"needsDisplayOnBoundsChange"];
+    if (!NS_EXTRA(CALayer, self)->_needsLayoutOnGeometryChange)
+        [w encodeBool: NO forKey: @"needsLayoutOnGeometryChange"];
     if (NS_EXTRA(CALayer, self)->_constraints != nil)
         [w encodeArray: NS_EXTRA(CALayer, self)->_constraints forKey: @"constraints"];
     if (NS_EXTRA(CALayer, self)->_layoutManager != nil)
@@ -925,8 +971,12 @@ static BOOL isOpaqueBlack(CGColorRef color) {
         NS_EXTRA(CALayer, self)->_rasterizationScale = real;
     if ([r decodeBool: &flag forKey: @"drawsAsynchronously"])
         NS_EXTRA(CALayer, self)->_drawsAsynchronously = flag;
+    if ([r decodeBool: &flag forKey: @"allowsGroupBlending"])
+        NS_EXTRA(CALayer, self)->_allowsGroupBlending = flag;
     if ([r decodeBool: &flag forKey: @"needsDisplayOnBoundsChange"])
         NS_EXTRA(CALayer, self)->_needsDisplayOnBoundsChange = flag;
+    if ([r decodeBool: &flag forKey: @"needsLayoutOnGeometryChange"])
+        NS_EXTRA(CALayer, self)->_needsLayoutOnGeometryChange = flag;
 
     // The copies below have no context yet, so the setters only retain or copy.
     CGColorRef color = [r copyColorForKey: @"backgroundColor"];
@@ -1019,7 +1069,10 @@ static BOOL isOpaqueBlack(CGColorRef color) {
         CGColorRelease(NS_EXTRA(CALayer, self)->_backgroundColor);
     if (NS_EXTRA(CALayer, self)->_borderColor)
         CGColorRelease(NS_EXTRA(CALayer, self)->_borderColor);
-    [NS_EXTRA(CALayer, self)->_contents release];
+    id contents = NS_EXTRA(CALayer, self)->_contents;
+    NS_EXTRA(CALayer, self)->_contents = nil;
+    unuseSurfaceContents(contents);
+    [contents release];
     [NS_EXTRA(CALayer, self)->_textureContents release];
     [NS_EXTRA(CALayer, self)->_contentsSwizzle release];
     [NS_EXTRA(CALayer, self)->_contentsScaling release];
@@ -1035,9 +1088,10 @@ static void replaceColor(CGColorRef *slot, CGColorRef value) {
         return;
     if (value)
         CGColorRetain(value);
-    if (*slot)
-        CGColorRelease(*slot);
+    CGColorRef old = *slot;
     *slot = value;
+    if (old)
+        CGColorRelease(old);
 }
 
 - (CGColorRef) backgroundColor {
@@ -1231,6 +1285,17 @@ static void replaceColor(CGColorRef *slot, CGColorRef value) {
     if (NS_EXTRA(CALayer, self)->_allowsGroupOpacity == value)
         return;
     NS_EXTRA(CALayer, self)->_allowsGroupOpacity = value;
+    [self _startContextTimer];
+}
+
+- (BOOL) allowsGroupBlending {
+    return NS_EXTRA(CALayer, self)->_allowsGroupBlending;
+}
+
+- (void) setAllowsGroupBlending: (BOOL) value {
+    if (NS_EXTRA(CALayer, self)->_allowsGroupBlending == value)
+        return;
+    NS_EXTRA(CALayer, self)->_allowsGroupBlending = value;
     [self _startContextTimer];
 }
 
@@ -1786,6 +1851,14 @@ static CFTimeInterval layerTimeFromAbsolute(CALayer *layer, CFTimeInterval time)
     NS_EXTRA(CALayer, self)->_needsDisplayOnBoundsChange = value;
 }
 
+- (BOOL) needsLayoutOnGeometryChange {
+    return NS_EXTRA(CALayer, self)->_needsLayoutOnGeometryChange;
+}
+
+- (void) setNeedsLayoutOnGeometryChange: (BOOL) value {
+    NS_EXTRA(CALayer, self)->_needsLayoutOnGeometryChange = value;
+}
+
 - (void) drawInContext: (CGContextRef) context {
     if ([NS_EXTRA(CALayer, self)->_delegate respondsToSelector: @selector(drawLayer:inContext:)])
         [NS_EXTRA(CALayer, self)->_delegate drawLayer: self inContext: context];
@@ -2115,9 +2188,11 @@ static id<CAAction> actionInStyle(NSDictionary *style, NSString *key) {
             @"opaque" : @NO,
             @"contentsOpaque" : @NO,
             @"needsDisplayOnBoundsChange" : @NO,
+            @"needsLayoutOnGeometryChange" : @YES,
             @"drawsAsynchronously" : @NO,
             @"allowsEdgeAntialiasing" : @YES,
             @"allowsGroupOpacity" : @YES,
+            @"allowsGroupBlending" : @YES,
             @"shouldRasterize" : @NO,
             @"wantsExtendedDynamicRangeContent" : @NO,
         } retain];
@@ -2231,7 +2306,10 @@ static id<CAAction> actionInStyle(NSDictionary *style, NSString *key) {
 }
 
 - (void) setContentsMultiplyColor: (CGColorRef) value {
+    if (colorsEqual(NS_EXTRA(CALayer, self)->_contentsMultiplyColor, value))
+        return;
     replaceColor(&NS_EXTRA(CALayer, self)->_contentsMultiplyColor, value);
+    [self _startContextTimer];
 }
 
 - (BOOL) wantsExtendedDynamicRangeContent {

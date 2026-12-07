@@ -26,6 +26,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 #import <AppKit/NSEPSImageRep.h>
 #import <AppKit/NSGraphicsContextFunctions.h>
 #import <AppKit/NSImage.h>
+#import <AppKit/NSWorkspace.h>
 #import "NSCoder+AppKit.h"
 #import <AppKit/NSAppearance.h>
 #import <AppKit/NSApplication.h>
@@ -42,7 +43,14 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 
 @interface NSImageSymbolConfiguration (Private)
 - (CGFloat) _placeholderSide;
+// The size, weight, scale and text style the configuration asks for, 0 or nil where it does not.
+- (CGFloat) _requestedPointSize;
+- (CGFloat) _requestedWeight;
+- (NSImageSymbolScale) _requestedScale;
+- (NSFontTextStyle) _requestedTextStyle;
 @end
+
+static CGFloat symbolTextStylePointSize(NSFontTextStyle style);
 
 // Defined in NSImageSymbolGlyphs.m.
 BOOL NSImageSymbolHasGlyph(NSString *name);
@@ -448,6 +456,19 @@ NSImageName const NSImageNameTouchBarVolumeUpTemplate =
         image = [self _drawnTemplateNamed: name];
     if (image == nil)
         image = NSImageSystemTemplateNamed(name);
+
+    // Private system image name: the icon of an executable file, which is the workspace's icon for the Unix
+    // executable type, looked up when first asked for and kept, so the same image comes back every time.
+    // Provenance: the name was seen at run time, in an application's own assertion text and in our imageNamed:
+    // log; the behaviour is inferred from the name and the public executable-file icon (tier: name only).
+    if (image == nil && [name isEqualToString: @"NSExecutableBinary"]) {
+        static NSImage *executableBinaryIcon;
+        @synchronized([NSImage class]) {
+            if (executableBinaryIcon == nil)
+                executableBinaryIcon = [[[NSWorkspace sharedWorkspace] iconForFileType: @"public.unix-executable"] retain];
+            image = executableBinaryIcon;
+        }
+    }
 
     // Cocoa AppKit always returns the same shared cached image
     return image;
@@ -868,6 +889,7 @@ NSImageName const NSImageNameTouchBarVolumeUpTemplate =
     [NS_EXTRA(NSImage, self)->_accessibilityDescription release];
     [NS_EXTRA(NSImage, self)->_symbolConfiguration release];
     [NS_EXTRA(NSImage, self)->_symbolName release];
+    [NS_EXTRA(NSImage, self)->_catalogSymbolSource release];
     [NS_EXTRA(NSImage, self)->_scaledRepCache release];
     [NS_EXTRA(NSImage, self)->_drawingHandlerRepCache release];
     [NS_EXTRA(NSImage, self)->_focusSnapshot release];
@@ -885,6 +907,7 @@ NSImageName const NSImageNameTouchBarVolumeUpTemplate =
     NS_EXTRA(NSImage, result)->_accessibilityDescription = [NS_EXTRA(NSImage, self)->_accessibilityDescription copy];
     NS_EXTRA(NSImage, result)->_symbolConfiguration = [NS_EXTRA(NSImage, self)->_symbolConfiguration retain];
     NS_EXTRA(NSImage, result)->_symbolName = [NS_EXTRA(NSImage, self)->_symbolName copy];
+    NS_EXTRA(NSImage, result)->_catalogSymbolSource = [NS_EXTRA(NSImage, self)->_catalogSymbolSource retain];
     NS_EXTRA(NSImage, result)->_scaledRepCache = nil;
     NS_EXTRA(NSImage, result)->_drawingHandlerRepCache = nil;
 
@@ -2450,22 +2473,18 @@ static NSUInteger scaledRepCacheBytes(NSArray *cache) {
 
 // Darling does not ship SF Symbols artwork (it is Apple's proprietary asset
 // catalog). A few symbols that apps commonly use have simple drawings of our
-// own (NSImageSymbolGlyphs.m); every other system symbol is drawn as the same
-// generic template glyph: a rounded square outline. Both are sized like a
-// symbol at the configured point size. Apple returns nil for names it doesn't
-// know; here only nil or empty names do, because there is no symbol list to
-// check against and apps usually expect an image for the names they ship with.
+// own (NSImageSymbolGlyphs.m), sized like a symbol at the configured point
+// size. As on macOS, a name that is empty or that has no symbol gives nil
+// (here: no drawing of ours); the system symbol methods never answer a
+// stand-in image. Observed on macOS 26.7.3 (nil for an unknown name), and
+// documented for init(systemSymbolName:accessibilityDescription:).
+// Test: tests/appkit-system-symbol-unknown-nil.m
 + (NSImage *) _systemSymbolImageNamed: (NSString *) name
                           description: (NSString *) description
                         configuration: (NSImageSymbolConfiguration *) configuration
 {
-    BOOL hasGlyph = NSImageSymbolHasGlyph(name);
-    static BOOL logged = NO;
-    if (!hasGlyph && !logged) {
-        logged = YES;
-        NSLog(@"NSImage: SF Symbols are not available, system symbol images "
-              @"are drawn as placeholders");
-    }
+    if ([name length] == 0 || !NSImageSymbolHasGlyph(name))
+        return nil;
 
     if (configuration == nil)
         configuration = [NSImageSymbolConfiguration
@@ -2510,12 +2529,27 @@ static NSUInteger scaledRepCacheBytes(NSArray *cache) {
                   accessibilityDescription: description];
 }
 
+// A symbol of the application's own is an image set of the main bundle's asset catalog, which is
+// looked up first.
+// Darling has no symbol artwork, so the catalog's renditions are used as they are (all weights and
+// scales kept; the image picks among them when drawn). The image is a plain NSImage, whatever the
+// receiving class.
+// Observed on macOS 26.7.3 with a catalog compiled from a custom symbol set into an application bundle (the
+// documentation describes the bundle parameter of the symbolName initializer as "The bundle containing the
+// image file or asset catalog"): the method returns the catalog's symbol for its name as a template image, the
+// same image +imageNamed: gives, and nil for a system symbol name and for any name the catalog does not have;
+// the system symbol method does not consult the catalog. The catalog lookup below is that behaviour.
+// A name that is not in the catalog gives nil, also when it names a system symbol, as on macOS.
+// Test: tests/appkit-nsimage-symbol-name-catalog.m
 + (instancetype) imageWithSymbolName: (NSString *) name
                        variableValue: (double) value
 {
-    return [self imageWithSystemSymbolName: name
-                             variableValue: value
-                  accessibilityDescription: nil];
+    NSImage *image = [[NSAssetCatalog catalogForBundle: [NSBundle mainBundle]] imageNamed: name];
+    if (image != nil) {
+        [image setTemplate: YES];
+        return image;
+    }
+    return nil;
 }
 
 + (instancetype) _imageWithSystemSymbolName: (NSString *) name {
@@ -2525,6 +2559,30 @@ static NSUInteger scaledRepCacheBytes(NSArray *cache) {
 - (NSImage *) imageWithSymbolConfiguration:
         (NSImageSymbolConfiguration *) configuration
 {
+    // A custom symbol of an asset catalog is sized again from the catalog for the configuration. Observed on
+    // macOS 26.7.3: the configuration replaces the one the image has, it is not merged into it (a point size
+    // given earlier does not survive a configuration that only has a scale), and a custom symbol's
+    // configuration of any other kind does not change its size.
+    // Test: tests/appkit-nsimage-symbol-name-catalog-actool.m
+    NSAssetCatalog *source = NS_EXTRA(NSImage, self)->_catalogSymbolSource;
+    if (source != nil) {
+        CGFloat pointSize = [configuration _requestedPointSize];
+        if (pointSize <= 0 && [configuration _requestedTextStyle] != nil)
+            pointSize = symbolTextStylePointSize([configuration _requestedTextStyle]);
+        NSImage *image = [source symbolImageNamed: NS_EXTRA(NSImage, self)->_symbolName
+                                        pointSize: pointSize
+                                           weight: [configuration _requestedWeight]
+                                            scale: [configuration _requestedScale]];
+        if (image != nil) {
+            [NS_EXTRA(NSImage, image)->_symbolConfiguration release];
+            NS_EXTRA(NSImage, image)->_symbolConfiguration =
+                    [(configuration != nil ? configuration : [NSImageSymbolConfiguration configurationWithScale: 0]) retain];
+            [image setAccessibilityDescription: NS_EXTRA(NSImage, self)->_accessibilityDescription];
+            return image;
+        }
+        return [[self copy] autorelease];
+    }
+
     if (NS_EXTRA(NSImage, self)->_symbolConfiguration == nil)
         return [[self copy] autorelease];
 
@@ -2554,6 +2612,34 @@ static NSUInteger scaledRepCacheBytes(NSArray *cache) {
 
 - (void) setResizingMode: (NSImageResizingMode) resizingMode {
     NS_EXTRA(NSImage, self)->_resizingMode = resizingMode;
+}
+
+@end
+
+// The point size macOS gives each text style, from the table of built-in text styles in the Human Interface
+// Guidelines; 13 (the body) for a style it does not know.
+static CGFloat symbolTextStylePointSize(NSFontTextStyle style) {
+    static const struct { NSString *const *style; CGFloat pointSize; } sizes[] = {
+        { &NSFontTextStyleLargeTitle, 26 }, { &NSFontTextStyleTitle1, 22 }, { &NSFontTextStyleTitle2, 17 },
+        { &NSFontTextStyleTitle3, 15 }, { &NSFontTextStyleHeadline, 13 }, { &NSFontTextStyleSubheadline, 11 },
+        { &NSFontTextStyleBody, 13 }, { &NSFontTextStyleCallout, 12 }, { &NSFontTextStyleFootnote, 10 },
+        { &NSFontTextStyleCaption1, 10 }, { &NSFontTextStyleCaption2, 10 },
+    };
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++)
+        if ([style isEqualToString: *sizes[i].style])
+            return sizes[i].pointSize;
+    return 13;
+}
+
+@implementation NSImage (NSAssetCatalogSymbol)
+
+- (void) _setCatalogSymbolSource: (NSAssetCatalog *) catalog name: (NSString *) name {
+    [NS_EXTRA(NSImage, self)->_catalogSymbolSource release];
+    NS_EXTRA(NSImage, self)->_catalogSymbolSource = [catalog retain];
+    [NS_EXTRA(NSImage, self)->_symbolName release];
+    NS_EXTRA(NSImage, self)->_symbolName = [name copy];
+    if (NS_EXTRA(NSImage, self)->_symbolConfiguration == nil)
+        NS_EXTRA(NSImage, self)->_symbolConfiguration = [[NSImageSymbolConfiguration configurationWithScale: 0] retain];
 }
 
 @end
@@ -2741,6 +2827,22 @@ static NSUInteger scaledRepCacheBytes(NSArray *cache) {
 - (NSUInteger) hash {
     return (NSUInteger) (_pointSize * 31) ^ (NSUInteger) _scale ^
            [_paletteColors hash];
+}
+
+- (CGFloat) _requestedPointSize {
+    return _pointSize;
+}
+
+- (CGFloat) _requestedWeight {
+    return _weight;
+}
+
+- (NSImageSymbolScale) _requestedScale {
+    return _scale;
+}
+
+- (NSFontTextStyle) _requestedTextStyle {
+    return _textStyle;
 }
 
 // Side of the square placeholder: the point size (default: the system font

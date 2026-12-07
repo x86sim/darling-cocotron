@@ -39,7 +39,7 @@
 
 @end
 
-// The property-based accessibility API (macOS 10.10). NSView, NSWindow, NSCell, NSMenuItem
+// The property-based accessibility API (macOS 10.10). NSView, NSWindow, NSCell, NSMenu, NSMenuItem
 // and NSApplication implement these; there is no assistive-technology backend behind them.
 @protocol NSAccessibility <NSObject>
 
@@ -154,4 +154,16 @@
 @protocol NSAccessibilityImage <NSAccessibilityElement>
 @required
 - (NSString *) accessibilityLabel;
+@end
+
+// The token of an element that is loaded on demand (declared in the SDK in NSAccessibilityConstants.h, which this
+// header cannot import)
+typedef id<NSSecureCoding, NSObject> NSAccessibilityLoadingToken;
+
+// Elements that are loaded when an assistive technology asks for them (custom rotor results)
+@protocol NSAccessibilityElementLoading <NSObject>
+@required
+- (id<NSAccessibilityElement>) accessibilityElementWithToken: (NSAccessibilityLoadingToken) token;
+@optional
+- (NSRange) accessibilityRangeInTargetElementWithToken: (NSAccessibilityLoadingToken) token;
 @end

@@ -19,6 +19,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 
 #import "NSViewLayoutInternal.h"
 #import <AppKit/NSApplication.h>
+#import <AppKit/NSButtonCell.h>
 #import <AppKit/NSCell.h>
 #import <AppKit/NSClipView.h>
 #import <AppKit/NSControl.h>
@@ -116,6 +117,12 @@ static NSMutableDictionary *cellClassDictionary = nil;
     }
 }
 
+// A hook so that a subclass can limit what it changes in the decoder to the
+// decoding of its own cell (see NSSecureTextField).
+- (id) _decodeCellWithKeyedCoder: (NSCoder *) coder {
+    return [coder decodeObjectForKey: @"NSCell"];
+}
+
 - initWithCoder: (NSCoder *) coder {
     [super initWithCoder: coder];
 
@@ -123,7 +130,7 @@ static NSMutableDictionary *cellClassDictionary = nil;
 
     if ([coder allowsKeyedCoding]) {
         NSKeyedUnarchiver *keyed = (NSKeyedUnarchiver *) coder;
-        [self setCell: [keyed decodeObjectForKey: @"NSCell"]];
+        [self setCell: [self _decodeCellWithKeyedCoder: keyed]];
 
         [_aux setTag: [keyed decodeIntegerForKey: @"NSTag"]];
 
@@ -469,6 +476,11 @@ static NSMutableDictionary *cellClassDictionary = nil;
 // size whatever its value (a slider) says no, so that moving it does not have the layout of its window solved again.
 - (BOOL) _intrinsicContentSizeDependsOnValue {
     return YES;
+}
+
+- (void) invalidateIntrinsicContentSizeForCell: (NSCell *) cell {
+    if (cell != nil && (cell == _cell || cell == [self selectedCell]))
+        [self invalidateIntrinsicContentSize];
 }
 
 // The value a control shows is part of its intrinsic size; setting the value it already has changes nothing.
@@ -869,7 +881,9 @@ static NSMutableDictionary *cellClassDictionary = nil;
 }
 
 - (void) mouseDown: (NSEvent *) event {
+    [[self retain] autorelease];
     BOOL sendAction = NO;
+    BOOL untilMouseUp = [[_cell class] prefersTrackingUntilMouseUp];
 
     if (![self isEnabled])
         return;
@@ -887,9 +901,11 @@ static NSMutableDictionary *cellClassDictionary = nil;
             if ([_cell trackMouse: event
                               inRect: [self bounds]
                               ofView: self
-                        untilMouseUp:
-                                [[_cell class] prefersTrackingUntilMouseUp]]) {
-                [_cell setState: ![_cell state]];
+                        untilMouseUp: untilMouseUp]) {
+                if ([_cell isKindOfClass: [NSButtonCell class]])
+                    [_cell setNextState];
+                else
+                    [_cell setState: ![_cell state]];
                 [self setNeedsDisplay: YES];
                 sendAction = YES;
                 break;
@@ -897,12 +913,14 @@ static NSMutableDictionary *cellClassDictionary = nil;
 
             [_cell highlight: NO withFrame: [self bounds] inView: self];
             [self setNeedsDisplay: YES];
+            if (untilMouseUp)
+                break;
         }
 
         [[self window] flushWindow];
         event = [[self window] nextEventMatchingMask: NSLeftMouseUpMask |
                                                       NSLeftMouseDraggedMask];
-    } while ([event type] != NSLeftMouseUp);
+    } while (event != nil && [event type] != NSLeftMouseUp);
 
     [self unlockFocus];
 

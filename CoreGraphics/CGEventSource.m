@@ -332,24 +332,27 @@ static CGSConnection *hardwareStateConnection(CGEventSourceStateID stateID);
 // reports as held (what the keys decoded so far say), like the key and button state.
 CGEventFlags CGEventSourceFlagsState(CGEventSourceStateID stateID) {
     CGEventFlags flags = 0;
+    CGSConnection *connection = hardwareStateConnection(stateID);
 
     _CGEventStateFlags(stateID, &flags);
-    return flags | (CGEventFlags) [hardwareStateConnection(stateID) hardwareModifierFlags];
+    return flags | (CGEventFlags) [connection hardwareModifierFlags];
 }
 
 // The time the local mouse events are suppressed after CGWarpMouseCursorPosition(), for the whole session
 // (documented default 0.25 seconds). A negative one is refused (observed on macOS 26.7.3 and Mojave).
-static _Atomic(double) gLocalEventsSuppressionInterval = 0.25;
+static double gLocalEventsSuppressionInterval = 0.25;
 
 CGError CGSetLocalEventsSuppressionInterval(CFTimeInterval seconds) {
     if (!(seconds >= 0))
         return kCGErrorRangeCheck;
-    __c11_atomic_store(&gLocalEventsSuppressionInterval, seconds, __ATOMIC_RELAXED);
+    __atomic_store(&gLocalEventsSuppressionInterval, &seconds, __ATOMIC_RELAXED);
     return kCGErrorSuccess;
 }
 
 double _CGSLocalEventsSuppressionInterval(void) {
-    return __c11_atomic_load(&gLocalEventsSuppressionInterval, __ATOMIC_RELAXED);
+    double seconds;
+    __atomic_load(&gLocalEventsSuppressionInterval, &seconds, __ATOMIC_RELAXED);
+    return seconds;
 }
 
 void CGEventSourceSetLocalEventsSuppressionInterval(CGEventSourceRef source, CFTimeInterval seconds) {
@@ -384,26 +387,47 @@ CGEventFilterMask CGEventSourceGetLocalEventsFilterDuringSuppressionState(CGEven
     return src->_filters[state];
 }
 
+// How old the window system's state may be when a question about it is answered, in nanoseconds (the same age the
+// backends give the key map they read from the window system), and when the main thread last took it.
+static const uint64_t kHardwareStateMaxAge = 1000000;
+static uint64_t gHardwareStateTime;
+
 // The hardware state of the window system, for the states that follow it.
 static CGSConnection *hardwareStateConnection(CGEventSourceStateID stateID) {
     if (stateID != kCGEventSourceStateCombinedSessionState &&
         stateID != kCGEventSourceStateHIDSystemState)
         return nil;
-    return _CGSConnectionForID(CGSDefaultConnection);
+    CGSConnection *connection = _CGSConnectionForID(CGSDefaultConnection);
+    // The state is the window system's now, not what the program's event loop has taken so far; a tap's callback has the state
+    // of its event. Programs ask in bursts (Carbon's GetKeys() asks for the 128 key codes one after the other, and games do
+    // that in every frame), so the window system is asked at most once in kHardwareStateMaxAge and the questions in
+    // between are answered from what it said then. Only the main thread takes the window system's events.
+    if (!_CGEventInTapCallback() && pthread_main_np()) {
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (gHardwareStateTime == 0 || now - gHardwareStateTime >= kHardwareStateMaxAge) {
+            [connection refreshHardwareState];
+            gHardwareStateTime = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        }
+    }
+    return connection;
 }
 
 // The posted events decide first; the combined and the HID state also follow the keys and
 // buttons the window system reports as down.
 bool CGEventSourceKeyState(CGEventSourceStateID stateID, CGKeyCode key) {
+    CGSConnection *connection = hardwareStateConnection(stateID);
+
     if (_CGEventStateKeyDown(stateID, key, NULL))
         return true;
-    return [hardwareStateConnection(stateID) isKeyDown: key];
+    return [connection isKeyDown: key];
 }
 
 bool CGEventSourceButtonState(CGEventSourceStateID stateID, CGMouseButton button) {
+    CGSConnection *connection = hardwareStateConnection(stateID);
+
     if (_CGEventStateButtonDown(stateID, button, NULL))
         return true;
-    return [hardwareStateConnection(stateID) isMouseButtonDown: button];
+    return [connection isMouseButtonDown: button];
 }
 
 static CFTimeInterval secondsSince(uint64_t last, BOOL neverIsStartup)

@@ -4,6 +4,7 @@
 #import "CTFontSPI.h"
 #import <Foundation/Foundation.h>
 #import <Onyx2D/O2Font_freetype.h>
+#import <objc/runtime.h>
 #include <pthread.h>
 
 const CFStringRef kCTFontURLAttribute = CFSTR("NSCTFontFileURLAttribute");
@@ -211,6 +212,28 @@ CTFontDescriptorRef CTFontDescriptorCreateWithNameAndSize(CFStringRef name, CGFl
     return CTFontDescriptorCreateWithAttributes((CFDictionaryRef) attributes);
 }
 
+static char matchedFaceKey;
+
+__attribute__((visibility("hidden")))
+BOOL KTFontDescriptorIsMatchedFace(CTFontDescriptorRef descriptor) {
+    if (descriptor == NULL)
+        return NO;
+    KTFontDescriptor *object = descriptorObject(descriptor);
+    return object != nil && objc_getAssociatedObject(object, &matchedFaceKey) != nil;
+}
+
+static BOOL overridesFaceSelection(NSDictionary *attributes) {
+    if (attributes == nil)
+        return NO;
+    return [attributes objectForKey: (NSString *) kCTFontTraitsAttribute] != nil ||
+           [attributes objectForKey: (NSString *) kCTFontCSSWeightAttribute] != nil ||
+           [attributes objectForKey: (NSString *) kCTFontCSSWidthAttribute] != nil ||
+           [attributes objectForKey: (NSString *) kCTFontStyleNameAttribute] != nil ||
+           [attributes objectForKey: (NSString *) kCTFontFamilyNameAttribute] != nil ||
+           [attributes objectForKey: (NSString *) kCTFontNameAttribute] != nil ||
+           [attributes objectForKey: (NSString *) kCTFontPostScriptNameAttribute] != nil;
+}
+
 CTFontDescriptorRef CTFontDescriptorCreateCopyWithAttributes(CTFontDescriptorRef original,
                                                             CFDictionaryRef attributes)
 {
@@ -226,6 +249,11 @@ CTFontDescriptorRef CTFontDescriptorCreateCopyWithAttributes(CTFontDescriptorRef
                      faceIndex: [descriptor faceIndex]
                        options: [descriptor options]];
     [merged release];
+    if (result != NULL && objc_getAssociatedObject(descriptor, &matchedFaceKey) != nil &&
+        !overridesFaceSelection((NSDictionary *) attributes)) {
+        objc_setAssociatedObject((id) result, &matchedFaceKey, (id) kCFBooleanTrue,
+                                 OBJC_ASSOCIATION_ASSIGN);
+    }
     return result;
 }
 
@@ -355,6 +383,18 @@ static NSString *stringAttribute(NSDictionary *attributes, CFStringRef key) {
     return [value isKindOfClass: [NSString class]] ? value : nil;
 }
 
+// The installed faces of a query's name attributes. A kCTFontLanguagesAttribute array in the query keeps
+// only the faces that support all its languages (as fontconfig's language sets say). GUESS: all, not
+// any, of the languages; the attribute is not reported on the matches.
+static NSArray *copyInstalledFacesForQuery(NSDictionary *query, NSString *family, NSString *postScriptName) {
+    NSString *style = stringAttribute(query, kCTFontStyleNameAttribute);
+    NSString *displayName = stringAttribute(query, kCTFontDisplayNameAttribute);
+    id languages = [query objectForKey: (NSString *) kCTFontLanguagesAttribute];
+    if ([languages isKindOfClass: [NSArray class]])
+        return O2FontCopyInstalledFacesSupportingLanguages(languages, family, postScriptName, style, displayName);
+    return O2FontCopyInstalledFaces(family, postScriptName, style, displayName);
+}
+
 CFArrayRef CTFontDescriptorCreateMatchingFontDescriptors(CTFontDescriptorRef descriptor,
                                                         CFSetRef mandatoryAttributes)
 {
@@ -371,20 +411,12 @@ CFArrayRef CTFontDescriptorCreateMatchingFontDescriptors(CTFontDescriptorRef des
     NSString *postScriptName = stringAttribute(query, kCTFontNameAttribute);
     if (postScriptName == nil)
         postScriptName = stringAttribute(query, kCTFontPostScriptNameAttribute);
-    NSArray *faces = O2FontCopyInstalledFaces(
-            family,
-            postScriptName,
-            stringAttribute(query, kCTFontStyleNameAttribute),
-            stringAttribute(query, kCTFontDisplayNameAttribute));
+    NSArray *faces = copyInstalledFacesForQuery(query, family, postScriptName);
     if (family != nil && [faces count] == 0) {
         NSString *installedFamily = O2FontCopyInstalledFamilyForStandardFamily(family);
         if (installedFamily != nil) {
             [faces release];
-            faces = O2FontCopyInstalledFaces(
-                    installedFamily,
-                    postScriptName,
-                    stringAttribute(query, kCTFontStyleNameAttribute),
-                    stringAttribute(query, kCTFontDisplayNameAttribute));
+            faces = copyInstalledFacesForQuery(query, installedFamily, postScriptName);
             [installedFamily release];
         }
     }
@@ -434,6 +466,8 @@ CFArrayRef CTFontDescriptorCreateMatchingFontDescriptors(CTFontDescriptorRef des
 
         BOOL accepted = YES;
         for (id key in (NSSet *) mandatoryAttributes) {
+            if (CFEqual((CFStringRef) key, kCTFontLanguagesAttribute))
+                continue; // already applied to the faces, and not reported on them
             id expected = attributeOrAlias(query, (CFStringRef) key);
             if (expected == nil || ![expected isEqual: attributeOrAlias(attributes, (CFStringRef) key)]) {
                 accepted = NO;
@@ -451,8 +485,12 @@ CFArrayRef CTFontDescriptorCreateMatchingFontDescriptors(CTFontDescriptorRef des
 
         CTFontDescriptorRef match =
                 CTFontDescriptorCreateWithAttributes((CFDictionaryRef) attributes);
-        [matches addObject: (id) match];
-        CFRelease(match);
+        if (match != NULL) {
+            objc_setAssociatedObject((id) match, &matchedFaceKey, (id) kCFBooleanTrue,
+                                     OBJC_ASSOCIATION_ASSIGN);
+            [matches addObject: (id) match];
+            CFRelease(match);
+        }
     }
     [faces release];
 
@@ -492,8 +530,10 @@ CTFontSymbolicTraits CTFontDescriptorGetSymbolicTraits(CTFontDescriptorRef descr
 {
     if (descriptor == NULL)
         return 0;
-    NSDictionary *traits = [[descriptorObject(descriptor) attributes]
+    id traits = [[descriptorObject(descriptor) attributes]
             objectForKey: (NSString *) kCTFontTraitsAttribute];
+    if (![traits isKindOfClass: [NSDictionary class]])
+        return 0;
     NSNumber *symbolic = [traits objectForKey: (NSString *) kCTFontSymbolicTrait];
     return [symbolic isKindOfClass: [NSNumber class]]
             ? (CTFontSymbolicTraits) [symbolic unsignedIntValue]
@@ -506,17 +546,42 @@ CTFontDescriptorRef CTFontDescriptorCreateCopyWithSymbolicTraits(CTFontDescripto
 {
     if (descriptor == NULL)
         return NULL;
-    NSDictionary *oldTraits = [[descriptorObject(descriptor) attributes]
-            objectForKey: (NSString *) kCTFontTraitsAttribute];
+    NSDictionary *attrs = [descriptorObject(descriptor) attributes];
+    id oldTraits = [attrs objectForKey: (NSString *) kCTFontTraitsAttribute];
+    if (![oldTraits isKindOfClass: [NSDictionary class]])
+        oldTraits = nil;
     NSMutableDictionary *traits = oldTraits != nil ? [oldTraits mutableCopy]
                                                    : [[NSMutableDictionary alloc] init];
     CTFontSymbolicTraits oldValue = CTFontDescriptorGetSymbolicTraits(descriptor);
     CTFontSymbolicTraits newValue = (oldValue & ~symTraitMask) | (symTraitValue & symTraitMask);
     [traits setObject: [NSNumber numberWithUnsignedInt: newValue]
                forKey: (NSString *) kCTFontSymbolicTrait];
-
-    NSDictionary *changes = [NSDictionary dictionaryWithObject: traits
-                                                        forKey: (NSString *) kCTFontTraitsAttribute];
+    NSMutableDictionary *changes = [NSMutableDictionary dictionary];
+    if (symTraitMask & kCTFontTraitBold) {
+        NSNumber *weightNum = [oldTraits objectForKey: (NSString *) kCTFontWeightTrait];
+        NSNumber *cssWeightNum = [attrs objectForKey: (NSString *) kCTFontCSSWeightAttribute];
+        BOOL hasWeight = [weightNum isKindOfClass: [NSNumber class]];
+        BOOL hasCSSWeight = [cssWeightNum isKindOfClass: [NSNumber class]];
+        double existingWeight = hasWeight ? [weightNum doubleValue] : 0.0;
+        BOOL wasBold = (oldValue & kCTFontTraitBold) != 0 ||
+                       (hasWeight && existingWeight >= kCTFontWeightSemibold) ||
+                       (!hasWeight && hasCSSWeight && [cssWeightNum doubleValue] >= 600.0);
+        BOOL wantBold = (newValue & kCTFontTraitBold) != 0;
+        if (wantBold && (!hasWeight || existingWeight < kCTFontWeightSemibold)) {
+            [traits setObject: [NSNumber numberWithDouble: kCTFontWeightBold]
+                       forKey: (NSString *) kCTFontWeightTrait];
+            if (hasCSSWeight)
+                [changes setObject: [NSNumber numberWithDouble: KTFontCSSWeightForWeightTrait(kCTFontWeightBold)]
+                            forKey: (NSString *) kCTFontCSSWeightAttribute];
+        } else if (!wantBold && wasBold) {
+            [traits setObject: [NSNumber numberWithDouble: kCTFontWeightRegular]
+                       forKey: (NSString *) kCTFontWeightTrait];
+            if (hasCSSWeight)
+                [changes setObject: [NSNumber numberWithDouble: KTFontCSSWeightForWeightTrait(kCTFontWeightRegular)]
+                            forKey: (NSString *) kCTFontCSSWeightAttribute];
+        }
+    }
+    [changes setObject: traits forKey: (NSString *) kCTFontTraitsAttribute];
     CTFontDescriptorRef result =
             CTFontDescriptorCreateCopyWithAttributes(descriptor, (CFDictionaryRef) changes);
     [traits release];
@@ -711,10 +776,43 @@ CTFontDescriptorRef CTFontDescriptorCreateWithTextStyle(CFStringRef style, CFStr
     const KTTextStyleMetrics *metrics = textStyleMetrics(style);
     if (metrics == NULL)
         return NULL;
-    // Darling's system UI font has a regular and a bold face.
-    CTFontUIFontType type = *metrics->macWeight >= kCTFontWeightBold ? kCTFontUIFontEmphasizedSystem
-                                                                     : kCTFontUIFontSystem;
+    CGFloat weight = *metrics->macWeight;
+    CTFontUIFontType type = weight >= kCTFontWeightSemibold ? kCTFontUIFontEmphasizedSystem
+                                                            : kCTFontUIFontSystem;
     CTFontDescriptorRef descriptor = CTFontDescriptorCreateForUIType(type, metrics->macSize, language);
+    if (descriptor == NULL)
+        return NULL;
+    if (weight != kCTFontWeightRegular) {
+        NSDictionary *oldTraits = (NSDictionary *) CTFontDescriptorCopyAttribute(descriptor, kCTFontTraitsAttribute);
+        NSMutableDictionary *traits = oldTraits != nil ? [oldTraits mutableCopy] : [[NSMutableDictionary alloc] init];
+        [oldTraits release];
+        [traits setObject: [NSNumber numberWithDouble: weight] forKey: (NSString *) kCTFontWeightTrait];
+        CTFontSymbolicTraits symbolic = (CTFontSymbolicTraits) [[traits objectForKey: (NSString *) kCTFontSymbolicTrait] unsignedIntValue];
+        if (weight >= kCTFontWeightSemibold)
+            symbolic |= kCTFontTraitBold;
+        else
+            symbolic &= ~kCTFontTraitBold;
+        [traits setObject: [NSNumber numberWithUnsignedInt: symbolic] forKey: (NSString *) kCTFontSymbolicTrait];
+        NSDictionary *changes = [NSDictionary dictionaryWithObjectsAndKeys:
+                traits, (NSString *) kCTFontTraitsAttribute,
+                [NSNumber numberWithDouble: KTFontCSSWeightForWeightTrait(weight)], (NSString *) kCTFontCSSWeightAttribute,
+                nil];
+        [traits release];
+        CTFontDescriptorRef weighted = CTFontDescriptorCreateCopyWithAttributes(descriptor, (CFDictionaryRef) changes);
+        CFRelease(descriptor);
+        descriptor = weighted;
+
+        // Update kCTFontNameAttribute so descriptor inspection and font creation stay consistent.
+        CTFontRef resolved = CTFontCreateWithFontDescriptor(descriptor, 0, NULL);
+        if (resolved != NULL) {
+            NSString *psName = (NSString *) CTFontCopyPostScriptName(resolved);
+            if (psName != nil) {
+                descriptor = descriptorAddingAttribute(descriptor, kCTFontNameAttribute, (CFStringRef) psName);
+                [psName release];
+            }
+            CFRelease(resolved);
+        }
+    }
     return descriptorAddingAttribute(descriptor, kCTFontDescriptorTextStyleAttribute, style);
 }
 

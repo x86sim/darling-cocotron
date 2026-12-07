@@ -12,8 +12,18 @@
 // bookkeeping has nothing to look for and skips walking view hierarchies.
 static NSUInteger linkedViewCount;
 
+// A view's controller is its next responder, and the controller's next responder is what followed the view before
+// (normally its superview; -[NSView _setSuperview:] keeps that up to date). A view the controller lets go of goes back
+// to that responder; the controller keeps it (observed on macOS 26.7.3 and Mac OS X 10.14.4: after -setView: with an
+// unattached view the controller still continues to the old view's superview).
+static void removeFromResponderChain(NSViewController *controller, NSView *view) {
+    if ([view nextResponder] == controller)
+        [view setNextResponder: [controller nextResponder]];
+}
+
 static void unlinkView(NSViewController *controller, NSView *view) {
     if (view != nil && [view _viewController] == controller) {
+        removeFromResponderChain(controller, view);
         [view _setViewController: nil];
         linkedViewCount--;
     }
@@ -71,13 +81,16 @@ NS_EXTRA_SYNTHESIZE_COPY(NSViewController, identifier, _identifier, NSUserInterf
 
 - (void) dealloc {
     unlinkView(self, _view);
-    [NS_EXTRA(NSViewController, self)->_externalObjectsTableForViewLoading release];
-    [NS_EXTRA(NSViewController, self)->_identifier release];
-    for (NSViewController *child in NS_EXTRA(NSViewController, self)->_childViewControllers)
-        NS_EXTRA(NSViewController, child)->_parentViewController = nil;
-    [NS_EXTRA(NSViewController, self)->_childViewControllers release];
-    [NS_EXTRA(NSViewController, self)->_storyboard release];
-    [NS_EXTRA(NSViewController, self)->_editors release];
+    if (NS_EXTRA_ALLOCATED(NSViewController, self)) {
+        [NS_EXTRA(NSViewController, self)->_externalObjectsTableForViewLoading release];
+        [NS_EXTRA(NSViewController, self)->_identifier release];
+        for (NSViewController *child in NS_EXTRA(NSViewController, self)->_childViewControllers)
+            NS_EXTRA(NSViewController, child)->_parentViewController = nil;
+        [NS_EXTRA(NSViewController, self)->_childViewControllers release];
+        [NS_EXTRA(NSViewController, self)->_storyboard release];
+        [NS_EXTRA(NSViewController, self)->_editors release];
+        [NS_EXTRA(NSViewController, self)->_autounbinder release];
+    }
 
     NS_EXTRA_FREE(NSViewController, self);
     [super dealloc];
@@ -167,9 +180,17 @@ NS_EXTRA_SYNTHESIZE_COPY(NSViewController, identifier, _identifier, NSUserInterf
     [_view release];
     _view = value;
     if (_view != nil) {
-        if ([_view _viewController] == nil)
+        NSViewController *previous = [_view _viewController];
+        if (previous == nil)
             linkedViewCount++;
+        else if (previous != self)
+            removeFromResponderChain(previous, _view);
         [_view _setViewController: self];
+        if ([_view nextResponder] != self) {
+            if ([_view nextResponder] != nil)
+                [self setNextResponder: [_view nextResponder]];
+            [_view setNextResponder: self];
+        }
     }
 }
 
@@ -332,6 +353,18 @@ NS_EXTRA_SYNTHESIZE_COPY(NSViewController, identifier, _identifier, NSUserInterf
         if (!committed)
             return NO;
     }
+    return YES;
+}
+
+- (void) prepareForSegue: (NSStoryboardSegue *) segue sender: (id) sender {
+}
+
+// The segue templates of a storyboard are not loaded, so there is never a segue to perform. A controller without a
+// matching segue returns without raising on macOS 10.14.4 and 26.7.3, whether or not it came from a storyboard.
+- (void) performSegueWithIdentifier: (NSStoryboardSegueIdentifier) identifier sender: (id) sender {
+}
+
+- (BOOL) shouldPerformSegueWithIdentifier: (NSStoryboardSegueIdentifier) identifier sender: (id) sender {
     return YES;
 }
 

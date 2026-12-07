@@ -27,6 +27,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 #import <AppKit/NSPopUpWindow.h>
 #import <AppKit/NSRaise.h>
 #import <Foundation/NSKeyedArchiver.h>
+#import <objc/runtime.h>
 
 NSNotificationName NSPopUpButtonCellWillPopUpNotification =
         @"NSPopUpButtonCellWillPopUpNotification";
@@ -96,6 +97,8 @@ NSNotificationName NSPopUpButtonCellWillPopUpNotification =
     NSPopUpButtonCell *copy = [super copyWithZone: zone];
 
     NS_EXTRA_COPY(NSPopUpButtonCell, copy, self);
+    NS_EXTRA(NSPopUpButtonCell, copy)->_delegate = nil;
+    objc_storeWeak(&NS_EXTRA(NSPopUpButtonCell, copy)->_delegate, [self delegate]);
     copy->_menu = [_menu copy];
 
     return copy;
@@ -128,6 +131,8 @@ NSNotificationName NSPopUpButtonCellWillPopUpNotification =
 }
 
 - (void) dealloc {
+    if (NS_EXTRA_ALLOCATED(NSPopUpButtonCell, self))
+        objc_storeWeak(&NS_EXTRA(NSPopUpButtonCell, self)->_delegate, nil);
     [_menu release];
     NS_EXTRA_FREE(NSPopUpButtonCell, self);
     [super dealloc];
@@ -696,6 +701,32 @@ static void texturedPopUpTitleInsets(BOOL pullsDown, NSControlSize size, CGFloat
         CGFloat fitted = ceil([self _widestItemWidthForPopUp] + extra);
 
         result.width = MAX(result.width, fitted);
+    } else if (NS_EXTRA(NSPopUpButtonCell, self)->_pullsDown &&
+               NS_EXTRA(NSPopUpButtonCell, self)->_arrowPosition != NSPopUpNoArrow) {
+        if ([self isBordered]) {
+            CGFloat left, taken;
+
+            if (NS_EXTRA(NSButtonCell, self)->_bezelStyle == NSTexturedRoundedBezelStyle)
+                texturedPopUpTitleInsets(YES, [self controlSize], &left, &taken);
+            else
+                popUpTitleInsets(YES, [self controlSize], &left, &taken);
+            NSAttributedString *title = [self attributedTitle];
+            CGFloat titleWidth = title != nil ? [title size].width : 0;
+            NSImage *image = [self image];
+            CGFloat imageWidth = image != nil ? [image size].width + 4 : 0;
+
+            result.width = MAX(result.width, ceil(titleWidth + imageWidth + taken));
+        } else {
+            NSImage *arrowImage = [self arrowImage];
+            if (arrowImage != nil) {
+                CGFloat sizeFactor = 0;
+                if ([self controlSize] == NSSmallControlSize)
+                    sizeFactor = 1;
+                else if ([self controlSize] == NSMiniControlSize)
+                    sizeFactor = 2;
+                result.width = ceil(result.width + [arrowImage size].width + (4 - sizeFactor) + 5.0);
+            }
+        }
     }
 
     switch ([self controlSize]) {
@@ -877,6 +908,14 @@ static void texturedPopUpTitleInsets(BOOL pullsDown, NSControlSize size, CGFloat
         NS_EXTRA(NSPopUpButtonCell, self)->_syncTitleNeeded = NO;
 
     }
+}
+
+- (id) delegate {
+    return objc_loadWeak(&NS_EXTRA(NSPopUpButtonCell, self)->_delegate);
+}
+
+- (void) setDelegate: (id) delegate {
+    objc_storeWeak(&NS_EXTRA(NSPopUpButtonCell, self)->_delegate, delegate);
 }
 
 @end

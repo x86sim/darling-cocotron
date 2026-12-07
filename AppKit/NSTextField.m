@@ -32,6 +32,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 #import <AppKit/NSWindow.h>
 #import "NSViewLayoutInternal.h"
 #import <AppKit/NSLinkedOnOrAfter.h>
+#import <objc/runtime.h>
 
 @interface NSTextView (TypingAttributesPrivate)
 - (void) _updateTypingAttributes;
@@ -72,7 +73,12 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
     [self invalidateIntrinsicContentSize];
 }
 
-NS_EXTRA_DEALLOC(NSTextField)
+- (void) dealloc {
+    // A weak slot has to be unregistered before the memory holding it goes.
+    objc_storeWeak(&_delegate, nil);
+    NS_EXTRA_FREE(NSTextField, self);
+    [super dealloc];
+}
 
 // A non-editable, non-selectable, borderless field without background that shows
 // the attributed text, sized to fit it. The line break mode comes from the
@@ -185,7 +191,7 @@ NS_EXTRA_DEALLOC(NSTextField)
     [super encodeWithCoder: coder];
 
     if (coder.allowsKeyedCoding) {
-        [coder encodeObject: _delegate forKey: @"NSDelegate"];
+        [coder encodeObject: objc_loadWeak(&_delegate) forKey: @"NSDelegate"];
         [coder encodeObject: NSStringFromSelector(NS_EXTRA(NSTextField, self)->_errorAction)
                      forKey: @"NSErrorAction"];
         [coder encodeDouble: NS_EXTRA(NSTextField, self)->_preferredMaxLayoutWidth
@@ -198,14 +204,20 @@ NS_EXTRA_DEALLOC(NSTextField)
 }
 
 // With a preferred maximum width, the cell's text wraps at that width: the intrinsic height is
-// that of the wrapped lines and the width that of the widest of them.
+// that of the wrapped lines and the width that of the widest of them. An editable field has no
+// intrinsic width, and its height is that of a single line whatever width it wraps at (black-box
+// observation on macOS 10.14.4 and 26.7.3, tests/appkit-toolbar-item-view-no-compound-resize.m).
 - (NSSize) intrinsicContentSize {
     CGFloat maxWidth = NS_EXTRA(NSTextField, self)->_preferredMaxLayoutWidth;
     NSCell *cell = [self cell];
 
+    if ([self isEditable]) {
+        NSSize size = [super intrinsicContentSize];
+        size.width = NSViewNoIntrinsicMetric;
+        return size;
+    }
     if (maxWidth > 0 && [cell wraps]) {
         NSSize size = [cell cellSizeForBounds: NSMakeRect(0, 0, maxWidth, NSStringDrawerLargeDimension)];
-
         NSSize inset = [(NSTextFieldCell *) cell _textInsetSize];
 
         return NSMakeSize(ceil(size.width - inset.width), size.height);
@@ -278,6 +290,23 @@ NS_EXTRA_DEALLOC(NSTextField)
     return YES;
 }
 
+// Stored only: there are no Writing Tools here.
+- (BOOL) allowsWritingTools {
+    return !NS_EXTRA(NSTextField, self)->_writingToolsDisallowed;
+}
+
+- (void) setAllowsWritingTools: (BOOL) value {
+    NS_EXTRA(NSTextField, self)->_writingToolsDisallowed = !value;
+}
+
+- (BOOL) allowsWritingToolsAffordance {
+    return NS_EXTRA(NSTextField, self)->_writingToolsAffordance;
+}
+
+- (void) setAllowsWritingToolsAffordance: (BOOL) value {
+    NS_EXTRA(NSTextField, self)->_writingToolsAffordance = value;
+}
+
 // Stored only: field editing offers no completions yet.
 - (BOOL) isAutomaticTextCompletionEnabled {
     return NS_EXTRA(NSTextField, self)->_automaticTextCompletionEnabled;
@@ -305,8 +334,13 @@ NS_EXTRA_DEALLOC(NSTextField)
     [_cell resetCursorRect: [self bounds] inView: self];
 }
 
+// QUIRK: the delegate is a zeroing weak reference: it reads nil once the delegate is deallocated and the field never
+// messages it then (ending an edit after the delegate's pane died). Evidence: the public documentation declares the
+// delegate property weak (tier 1); a third-party app that releases the delegate of an edited field crashed here
+// (runtime observation under Darling, tier 3).
+// Test: tests/appkit-textfield-weak-delegate.m
 - delegate {
-    return _delegate;
+    return objc_loadWeak(&_delegate);
 }
 
 - (void) setDelegate: delegate {
@@ -323,15 +357,18 @@ NS_EXTRA_DEALLOC(NSTextField)
                  {NULL, nil}};
     int i;
 
-    if (_delegate != nil)
+    // The slot's raw value is only an identity here, never messaged: while the old delegate is deallocating (a
+    // -dealloc that calls -setDelegate: nil) the weak load already reads nil but its registrations must still go.
+    id oldDelegate = _delegate;
+    if (oldDelegate != nil)
         for (i = 0; notes[i].selector != NULL; i++)
-            [center removeObserver: _delegate name: notes[i].name object: self];
+            [center removeObserver: oldDelegate name: notes[i].name object: self];
 
-    _delegate = delegate;
+    objc_storeWeak(&_delegate, delegate);
 
     for (i = 0; notes[i].selector != NULL; i++)
-        if ([_delegate respondsToSelector: notes[i].selector])
-            [center addObserver: _delegate
+        if ([delegate respondsToSelector: notes[i].selector])
+            [center addObserver: delegate
                        selector: notes[i].selector
                            name: notes[i].name
                          object: self];
@@ -495,9 +532,25 @@ NS_EXTRA_DEALLOC(NSTextField)
     return [self nextKeyView];
 }
 
+// Copies the text of the field editor into the cell. The cell's setters tell the key-value observers of the
+// field about the change, and an observer's read of the old value goes back through -[NSActionCell objectValue]
+// into -validateEditing. The flush is therefore off while it runs, or that read would start another one without
+// end. Text the cell already shows is not stored again, so the read of a value that does not change takes no
+// part in redisplay and observers see no change.
 - (void) validateEditing {
     if (NS_EXTRA(NSTextField, self)->_suppressesEditorFlush)
         return;
+    if (NS_EXTRA(NSControl, self)->_currentEditor) {
+        NS_EXTRA(NSTextField, self)->_suppressesEditorFlush = YES;
+        @try {
+            [self _flushCurrentEditor];
+        } @finally {
+            NS_EXTRA(NSTextField, self)->_suppressesEditorFlush = NO;
+        }
+    }
+}
+
+- (void) _flushCurrentEditor {
     if (NS_EXTRA(NSControl, self)->_currentEditor) {
         NSString *string = [NS_EXTRA(NSControl, self)->_currentEditor string];
         BOOL acceptsString = YES;
@@ -515,8 +568,9 @@ NS_EXTRA_DEALLOC(NSTextField)
                 // Ask the delegate what to do
                 SEL sel = @selector(control:
                         didFailToFormatString:errorDescription:);
-                if ([_delegate respondsToSelector: sel]) {
-                    acceptsString = [_delegate control: self
+                id delegate = objc_loadWeak(&_delegate);
+                if ([delegate respondsToSelector: sel]) {
+                    acceptsString = [delegate control: self
                                  didFailToFormatString: string
                                       errorDescription: error];
                 }
@@ -529,11 +583,12 @@ NS_EXTRA_DEALLOC(NSTextField)
                     NSAttributedString *text = [textview textStorage];
                     NSAttributedString *attrStr = [[[NSAttributedString alloc]
                             initWithAttributedString: text] autorelease];
-                    [[self selectedCell] setAttributedStringValue: attrStr];
+                    if (![attrStr isEqual: [[self selectedCell] objectValue]])
+                        [[self selectedCell] setAttributedStringValue: attrStr];
                 } else {
                     [[self selectedCell] setStringValue: string];
                 }
-            } else {
+            } else if (![[[self selectedCell] stringValue] isEqualToString: string]) {
                 [[self selectedCell] setStringValue: string];
             }
         }
@@ -589,9 +644,10 @@ NS_EXTRA_DEALLOC(NSTextField)
 }
 
 - (BOOL) textShouldBeginEditing: (NSText *) text {
-    if ([_delegate respondsToSelector: @selector(control:
+    id delegate = objc_loadWeak(&_delegate);
+    if ([delegate respondsToSelector: @selector(control:
                                                textShouldBeginEditing:)])
-        if ([_delegate control: self textShouldBeginEditing: text] == NO) {
+        if ([delegate control: self textShouldBeginEditing: text] == NO) {
             NSBeep();
             return NO;
         }
@@ -599,9 +655,10 @@ NS_EXTRA_DEALLOC(NSTextField)
 }
 
 - (BOOL) textShouldEndEditing: (NSText *) text {
-    if ([_delegate respondsToSelector: @selector(control:
+    id delegate = objc_loadWeak(&_delegate);
+    if ([delegate respondsToSelector: @selector(control:
                                                textShouldEndEditing:)])
-        if ([_delegate control: self textShouldEndEditing: text] == NO) {
+        if ([delegate control: self textShouldEndEditing: text] == NO) {
             NSBeep();
             return NO;
         }
@@ -654,8 +711,11 @@ NS_EXTRA_DEALLOC(NSTextField)
 }
 
 - (void) setEditable: (BOOL) flag {
+    BOOL wasEditable = [self isEditable];
     [super setEditable: flag];
     [NS_EXTRA(NSControl, self)->_currentEditor setEditable: [self isEditable]];
+    if (wasEditable != [self isEditable])
+        [self invalidateIntrinsicContentSize];
 }
 
 - (void) setSelectable: (BOOL) flag {
@@ -818,10 +878,11 @@ static void addAttributeWhereMissing(NSMutableAttributedString *text, NSString *
 
 - (void) doCommandBySelector: (SEL) selector {
     BOOL didSelector = NO;
+    id delegate = objc_loadWeak(&_delegate);
 
-    if ([_delegate respondsToSelector: @selector(control:
+    if ([delegate respondsToSelector: @selector(control:
                                                 textView:doCommandBySelector:)])
-        didSelector = [_delegate control: self
+        didSelector = [delegate control: self
                                 textView: (NSTextView *) NS_EXTRA(NSControl, self)->_currentEditor
                      doCommandBySelector: selector];
 
@@ -831,6 +892,15 @@ static void addAttributeWhereMissing(NSMutableAttributedString *text, NSString *
 
 - (void) setTitleWithMnemonic: (NSString *) value {
     [self setStringValue: value];
+}
+
+// Stored only: truncation tightening is not applied during layout.
+- (BOOL) allowsDefaultTighteningForTruncation {
+    return NS_EXTRA(NSTextField, self)->_allowsDefaultTighteningForTruncation;
+}
+
+- (void) setAllowsDefaultTighteningForTruncation: (BOOL) flag {
+    NS_EXTRA(NSTextField, self)->_allowsDefaultTighteningForTruncation = flag;
 }
 
 @end

@@ -66,8 +66,10 @@ NSString *const NSOutlineViewShowHideButtonKey =
 - (BOOL) delegateShouldSelectTableColumn: (NSTableColumn *) tableColumn;
 - (BOOL) _isGroupRow: (NSInteger) row;
 - (BOOL) _delegateMakesCellViews;
+- (NSCell *) _dataCellForTableColumn: (NSTableColumn *) column row: (NSInteger) row fromDelegate: (BOOL *) fromDelegate;
 - (void) _recycleAllCellViews;
 - (BOOL) delegateShouldSelectRow: (NSInteger) row;
+- (BOOL) _userSelectRowIndexes: (NSIndexSet *) indexes byExtendingSelection: (BOOL) extend;
 - (BOOL) delegateShouldEditTableColumn: (NSTableColumn *) tableColumn
                                    row: (NSInteger) row;
 - (BOOL) delegateSelectionShouldChange;
@@ -84,6 +86,8 @@ NSString *const NSOutlineViewShowHideButtonKey =
 @end
 
 @interface NSTableView (NSOutlineViewBindings)
+- (void) _setSelectedRowIndexes: (NSIndexSet *) value;
+- (void) _setSelectedRowIndexes: (NSIndexSet *) value announce: (BOOL) announce;
 - (void) _establishBindingsWithDestinationIfUnbound: (id) destination;
 - (void) _boundValuesChanged;
 @end
@@ -105,15 +109,68 @@ static inline BOOL usesDataSourceContent(NSOutlineView *self) {
            [dataSource respondsToSelector: @selector(outlineView:numberOfChildrenOfItem:)];
 }
 
+// The tree node for an item, nil when "content" is not bound (an item then is no tree node).
 static inline NSTreeNode *boundNode(NSOutlineView *self, id item) {
+    id binder = [self _binderForBinding: @"content"];
+    if (binder == nil)
+        return nil;
     if (item != nil)
         return item;
-    id binder = [self _binderForBinding: @"content"];
     return [[binder destination] valueForKeyPath: [binder keyPath]];
 }
 
 static inline BOOL isItemExpanded(NSOutlineView *self, id item) {
+    // A nil key is not portable in a map table that compares objects, and nil is never expanded.
+    if (item == nil)
+        return NO;
     return (BOOL)((unsigned) NSMapGet(NS_EXTRA(NSOutlineView, self)->_itemToExpansionState, item));
+}
+
+// The tables that give an item its row, parent, level, expansion state and child count. The tables retain nothing:
+// retainItem() holds the items.
+// QUIRK: while stronglyReferencesItems is YES an item is identified by -isEqual: and -hash, not by address, so a data
+// source that returns a new object for the same item on every call (a Swift value bridged to an object is one) keeps
+// its expansion state and rows. Not documented. Evidence: a write-up by an AppKit engineer that the expansion state
+// survives a reload for items that are equal and have the same hash (https://www.corbinstreehouse.com/blog/?p=13, 2005,
+// tier 1). It predates stronglyReferencesItems and says nothing about NO: with NO the items stay identified by address,
+// because the application owns them then and a key may be gone, and equality would send it messages (an inference,
+// the weakest tier: needs maintainer approval).
+// Test: tests/appkit-outline-view-equal-items.m
+static NSMapTable *createItemKeyedTable(NSOutlineView *self, NSMapTableValueCallBacks valueCallBacks) {
+    return NSCreateMapTable(NS_EXTRA(NSOutlineView, self)->_doesNotRetainItems ? NSNonOwnedPointerOrNullMapKeyCallBacks
+                                                                               : NSNonRetainedObjectMapKeyCallBacks,
+                            valueCallBacks, 0);
+}
+
+static void createItemMapTables(NSOutlineView *self) {
+    NS_EXTRA(NSOutlineView, self)->_rowToItem = NSCreateMapTable(NSIntegerMapKeyCallBacks,
+                                                                 NSNonOwnedPointerMapValueCallBacks, 0);
+    NS_EXTRA(NSOutlineView, self)->_itemToRow = createItemKeyedTable(self, NSIntegerMapValueCallBacks);
+    NS_EXTRA(NSOutlineView, self)->_itemToParent = createItemKeyedTable(self, NSNonOwnedPointerMapValueCallBacks);
+    NS_EXTRA(NSOutlineView, self)->_itemToLevel = createItemKeyedTable(self, NSIntegerMapValueCallBacks);
+    NS_EXTRA(NSOutlineView, self)->_itemToExpansionState = createItemKeyedTable(self, NSIntegerMapValueCallBacks);
+    NS_EXTRA(NSOutlineView, self)->_itemToNumberOfChildren = createItemKeyedTable(self, NSIntegerMapValueCallBacks);
+}
+
+static void freeItemMapTables(NSOutlineView *self) {
+    NSFreeMapTable(NS_EXTRA(NSOutlineView, self)->_rowToItem);
+    NSFreeMapTable(NS_EXTRA(NSOutlineView, self)->_itemToRow);
+    NSFreeMapTable(NS_EXTRA(NSOutlineView, self)->_itemToParent);
+    NSFreeMapTable(NS_EXTRA(NSOutlineView, self)->_itemToLevel);
+    NSFreeMapTable(NS_EXTRA(NSOutlineView, self)->_itemToExpansionState);
+    NSFreeMapTable(NS_EXTRA(NSOutlineView, self)->_itemToNumberOfChildren);
+}
+
+// The outline view retains and releases the objects its data source returns while stronglyReferencesItems is YES (the
+// documented default for applications linked on macOS 10.12 or later). The map tables retain nothing, so this
+// array is what keeps them alive: the last load's items, replaced by loadRootItem once the new tables are built, plus the
+// items expandItem: / collapseItem: were given.
+static inline void retainItem(NSOutlineView *self, id item) {
+    if (item == nil || NS_EXTRA(NSOutlineView, self)->_doesNotRetainItems)
+        return;
+    if (NS_EXTRA(NSOutlineView, self)->_retainedItems == nil)
+        NS_EXTRA(NSOutlineView, self)->_retainedItems = [[NSMutableArray alloc] init];
+    [NS_EXTRA(NSOutlineView, self)->_retainedItems addObject: item];
 }
 
 // The root item is nil, and a nil key in a map table is not portable: Apple's
@@ -134,6 +191,7 @@ static inline NSInteger numberOfChildrenOfItemAndReload(NSOutlineView *self,
     if (!reload)
         result = (NSInteger) NSMapGet(NS_EXTRA(NSOutlineView, self)->_itemToNumberOfChildren, key);
     else {
+        retainItem(self, item);
         result = usesDataSourceContent(self)
                          ? [self->_dataSource outlineView: self
                                    numberOfChildrenOfItem: item]
@@ -186,20 +244,7 @@ static inline id childOfItemAtIndex(NSOutlineView *self, id item,
     if ([coder allowsKeyedCoding]) {
         NSKeyedUnarchiver *keyed = (NSKeyedUnarchiver *) coder;
 
-        NS_EXTRA(NSOutlineView, self)->_rowToItem = NSCreateMapTable(NSIntegerMapKeyCallBacks,
-                                      NSNonOwnedPointerMapValueCallBacks, 0);
-        NS_EXTRA(NSOutlineView, self)->_itemToRow = NSCreateMapTable(NSNonOwnedPointerOrNullMapKeyCallBacks,
-                                      NSIntegerMapValueCallBacks, 0);
-        NS_EXTRA(NSOutlineView, self)->_itemToParent = NSCreateMapTable(NSNonOwnedPointerOrNullMapKeyCallBacks,
-                                         NSNonOwnedPointerMapValueCallBacks, 0);
-        NS_EXTRA(NSOutlineView, self)->_itemToLevel = NSCreateMapTable(NSNonOwnedPointerOrNullMapKeyCallBacks,
-                                        NSIntegerMapValueCallBacks, 0);
-        NS_EXTRA(NSOutlineView, self)->_itemToExpansionState =
-                NSCreateMapTable(NSNonOwnedPointerOrNullMapKeyCallBacks,
-                                 NSIntegerMapValueCallBacks, 0);
-        NS_EXTRA(NSOutlineView, self)->_itemToNumberOfChildren =
-                NSCreateMapTable(NSNonOwnedPointerOrNullMapKeyCallBacks,
-                                 NSIntegerMapValueCallBacks, 0);
+        createItemMapTables(self);
 
         _markerCell = [[NSButtonCell alloc] initImageCell: nil];
         [_markerCell setBezelStyle: NSDisclosureBezelStyle];
@@ -216,20 +261,7 @@ static inline id childOfItemAtIndex(NSOutlineView *self, id item,
 
         _outlineTableColumn = [[[self tableColumns] objectAtIndex: 0] retain];
     } else {
-        NS_EXTRA(NSOutlineView, self)->_rowToItem = NSCreateMapTable(NSIntegerMapKeyCallBacks,
-                                      NSNonOwnedPointerMapValueCallBacks, 0);
-        NS_EXTRA(NSOutlineView, self)->_itemToRow = NSCreateMapTable(NSNonOwnedPointerOrNullMapKeyCallBacks,
-                                      NSIntegerMapValueCallBacks, 0);
-        NS_EXTRA(NSOutlineView, self)->_itemToParent = NSCreateMapTable(NSNonOwnedPointerOrNullMapKeyCallBacks,
-                                         NSNonOwnedPointerMapValueCallBacks, 0);
-        NS_EXTRA(NSOutlineView, self)->_itemToLevel = NSCreateMapTable(NSNonOwnedPointerOrNullMapKeyCallBacks,
-                                        NSIntegerMapValueCallBacks, 0);
-        NS_EXTRA(NSOutlineView, self)->_itemToExpansionState =
-                NSCreateMapTable(NSNonOwnedPointerOrNullMapKeyCallBacks,
-                                 NSIntegerMapValueCallBacks, 0);
-        NS_EXTRA(NSOutlineView, self)->_itemToNumberOfChildren =
-                NSCreateMapTable(NSNonOwnedPointerOrNullMapKeyCallBacks,
-                                 NSIntegerMapValueCallBacks, 0);
+        createItemMapTables(self);
 
         _markerCell = [[NSButtonCell alloc] initImageCell: nil];
         [_markerCell setBezelStyle: NSDisclosureBezelStyle];
@@ -252,20 +284,7 @@ static inline id childOfItemAtIndex(NSOutlineView *self, id item,
 
 - (id) initWithFrame: (NSRect) frame {
     [super initWithFrame: frame];
-    NS_EXTRA(NSOutlineView, self)->_rowToItem = NSCreateMapTable(NSIntegerMapKeyCallBacks,
-                                  NSNonOwnedPointerMapValueCallBacks, 0);
-    NS_EXTRA(NSOutlineView, self)->_itemToRow = NSCreateMapTable(NSNonOwnedPointerOrNullMapKeyCallBacks,
-                                  NSIntegerMapValueCallBacks, 0);
-    NS_EXTRA(NSOutlineView, self)->_itemToParent = NSCreateMapTable(NSNonOwnedPointerOrNullMapKeyCallBacks,
-                                     NSNonOwnedPointerMapValueCallBacks, 0);
-    NS_EXTRA(NSOutlineView, self)->_itemToLevel = NSCreateMapTable(NSNonOwnedPointerOrNullMapKeyCallBacks,
-                                    NSIntegerMapValueCallBacks, 0);
-    NS_EXTRA(NSOutlineView, self)->_itemToExpansionState =
-            NSCreateMapTable(NSNonOwnedPointerOrNullMapKeyCallBacks,
-                             NSIntegerMapValueCallBacks, 0);
-    NS_EXTRA(NSOutlineView, self)->_itemToNumberOfChildren =
-            NSCreateMapTable(NSNonOwnedPointerOrNullMapKeyCallBacks,
-                             NSIntegerMapValueCallBacks, 0);
+    createItemMapTables(self);
 
     _markerCell = [[NSButtonCell alloc] initImageCell: nil];
     [_markerCell setBezelStyle: NSDisclosureBezelStyle];
@@ -285,16 +304,12 @@ static inline id childOfItemAtIndex(NSOutlineView *self, id item,
 }
 
 - (void) dealloc {
-    NSFreeMapTable(NS_EXTRA(NSOutlineView, self)->_rowToItem);
-    NSFreeMapTable(NS_EXTRA(NSOutlineView, self)->_itemToRow);
-    NSFreeMapTable(NS_EXTRA(NSOutlineView, self)->_itemToParent);
-    NSFreeMapTable(NS_EXTRA(NSOutlineView, self)->_itemToLevel);
-    NSFreeMapTable(NS_EXTRA(NSOutlineView, self)->_itemToExpansionState);
-    NSFreeMapTable(NS_EXTRA(NSOutlineView, self)->_itemToNumberOfChildren);
+    freeItemMapTables(self);
 
     [_markerCell release];
     [_outlineTableColumn release];
     [NS_EXTRA(NSOutlineView, self)->_dropItem release];
+    [NS_EXTRA(NSOutlineView, self)->_retainedItems release];
 
     NS_EXTRA_FREE(NSOutlineView, self);
     [super dealloc];
@@ -330,8 +345,16 @@ static inline id childOfItemAtIndex(NSOutlineView *self, id item,
 }
 
 - (BOOL) isExpandable: (id) item {
-    if (!usesDataSourceContent(self))
+    if (!usesDataSourceContent(self)) {
+        // QUIRK: with neither a data source that provides content nor "content" bound the outline view has no
+        // items: nothing is expandable and no item has children, so an item left from an earlier data source (the
+        // data source was set to nil) raises no exception. Not documented. Evidence: black-box observation on macOS
+        // 26.7.3 and 10.14.4 (x86_64 and i386) with the test below (tier 2).
+        // Test: tests/appkit-outline-view-nil-data-source.m
+        if ([self _binderForBinding: @"content"] == nil)
+            return NO;
         return ![boundNode(self, item) isLeaf];
+    }
     return [_dataSource outlineView: self isItemExpandable: item];
 }
 
@@ -366,6 +389,44 @@ static inline id childOfItemAtIndex(NSOutlineView *self, id item,
 
 - (BOOL) indentationMarkerFollowsCell {
     return NS_EXTRA(NSOutlineView, self)->_indentationMarkerFollowsCell;
+}
+
+- (BOOL) stronglyReferencesItems {
+    return !NS_EXTRA(NSOutlineView, self)->_doesNotRetainItems;
+}
+
+- (void) setStronglyReferencesItems: (BOOL) flag {
+    if (flag == !NS_EXTRA(NSOutlineView, self)->_doesNotRetainItems)
+        return;
+    if (NS_EXTRA(NSOutlineView, self)->_isBuildingCache)
+        [NSException raise: NSInternalInconsistencyException
+                    format: @"stronglyReferencesItems cannot change while the outline view loads its items"];
+    // The items already in the tables are only retained by loads made while the property is YES: with NO they stay held
+    // until the next load (they may be the only reference), and with YES the next load retains them.
+    // The tables identify items by equality with YES and by address with NO, so they are made again. Going to NO keeps
+    // the expansion state (an address needs no message to the item). Going to YES drops it: its keys were held by the
+    // application and may be gone, and equality sends them messages.
+    NSMutableArray *expandedKeys = [NSMutableArray array];
+    NSMutableArray *expansionStates = [NSMutableArray array];
+
+    if (!flag) {
+        NSMapEnumerator state = NSEnumerateMapTable(NS_EXTRA(NSOutlineView, self)->_itemToExpansionState);
+        void *key, *value;
+
+        while (NSNextMapEnumeratorPair(&state, &key, &value)) {
+            [expandedKeys addObject: (id) key];
+            [expansionStates addObject: [NSNumber numberWithInteger: (NSInteger) value]];
+        }
+        NSEndMapTableEnumeration(&state);
+    }
+
+    freeItemMapTables(self);
+    NS_EXTRA(NSOutlineView, self)->_doesNotRetainItems = !flag;
+    createItemMapTables(self);
+    for (NSUInteger i = 0; i < [expandedKeys count]; i++)
+        NSMapInsert(NS_EXTRA(NSOutlineView, self)->_itemToExpansionState, [expandedKeys objectAtIndex: i],
+                    (void *) [[expansionStates objectAtIndex: i] integerValue]);
+    [self invalidateRowCache];
 }
 
 - (BOOL) autosaveExpandedItems {
@@ -417,6 +478,7 @@ static inline id childOfItemAtIndex(NSOutlineView *self, id item,
                               object: self
                             userInfo: userInfo];
 
+        retainItem(self, item);
         NSMapInsert(NS_EXTRA(NSOutlineView, self)->_itemToExpansionState, item, (void *) YES);
 
         [self invalidateRowCache];
@@ -467,7 +529,7 @@ static inline id childOfItemAtIndex(NSOutlineView *self, id item,
               numberOfRows = [self numberOfRows];
 
     for (; i < numberOfRows; i++) {
-        NSCell *dataCell = [column dataCellForRow: i];
+        NSCell *dataCell = [self _dataCellForTableColumn: column row: i fromDelegate: NULL];
         id item = [self itemAtRow: i];
         NSInteger level = [self levelForItem: item];
 
@@ -496,8 +558,24 @@ static inline id childOfItemAtIndex(NSOutlineView *self, id item,
 }
 
 - (void) expandItem: (id) item expandChildren: (BOOL) expandChildren {
+    // Expanding only adds rows, so every selected item keeps a row; the selection follows the items to their new rows.
+    NSIndexSet *selectedRows = [self selectedRowIndexes];
+    NSArray *selectedItems = [selectedRows count] > 0 ? [self _itemsAtRows: selectedRows] : nil;
+
     if ([self _delayResizeButExpandItem: item expandChildren: expandChildren]) {
         [self noteNumberOfRowsChanged];
+        if (selectedItems != nil) {
+            NSMutableIndexSet *rows = [NSMutableIndexSet indexSet];
+
+            for (id selected in selectedItems) {
+                NSInteger row = [self rowForItem: selected];
+
+                if (row >= 0)
+                    [rows addIndex: row];
+            }
+            if (![rows isEqualToIndexSet: selectedRows])
+                [self _setSelectedRowIndexes: rows announce: NO]; // the same items: no change to post (macOS 26.7.3, 10.14.4)
+        }
         if (NS_EXTRA(NSOutlineView, self)->_autoresizesOutlineColumn) {
             [self _tightenUpColumn: _outlineTableColumn forItem: item];
             if ([_outlineTableColumn width] < [_outlineTableColumn minWidth])
@@ -509,6 +587,22 @@ static inline id childOfItemAtIndex(NSOutlineView *self, id item,
 
 - (void) expandItem: (id) item {
     [self expandItem: item expandChildren: NO];
+}
+
+// The selection after the rows under the item at itemRow, through lastRow, go away: the rows after them move up, and a
+// selected row under the item is no longer selected (the item does not become selected instead). Observed on macOS 26.7.3
+// and Mac OS X 10.14.4 (black-box, tests/appkit-outline-view-collapse-selection.m).
+- (NSIndexSet *) _selectionAfterCollapsingRow: (NSInteger) itemRow subtreeEnd: (NSInteger) lastRow {
+    NSIndexSet *selected = [self selectedRowIndexes];
+    NSMutableIndexSet *result = [NSMutableIndexSet indexSet];
+
+    for (NSUInteger row = [selected firstIndex]; row != NSNotFound; row = [selected indexGreaterThanIndex: row]) {
+        if ((NSInteger) row <= itemRow)
+            [result addIndex: row];
+        else if ((NSInteger) row > lastRow)
+            [result addIndex: row - (lastRow - itemRow)];
+    }
+    return result;
 }
 
 - (void) collapseItem: (id) item collapseChildren: (BOOL) collapseChildren {
@@ -528,9 +622,25 @@ static inline id childOfItemAtIndex(NSOutlineView *self, id item,
                               object: self
                             userInfo: userInfo];
 
+        NSInteger itemRow = [self rowForItem: item];
+        NSInteger lastRow = itemRow;
+        NSInteger itemLevel = [self levelForItem: item];
+
+        // The rows of the item's descendants follow it.
+        if (itemRow >= 0)
+            while (lastRow + 1 < [self numberOfRows] && [self levelForRow: lastRow + 1] > itemLevel)
+                lastRow++;
+        NSIndexSet *selection = itemRow >= 0 ? [self _selectionAfterCollapsingRow: itemRow subtreeEnd: lastRow] : nil;
+
+        retainItem(self, item);
         NSMapInsert(NS_EXTRA(NSOutlineView, self)->_itemToExpansionState, item, (void *) NO);
 
         [self invalidateRowCache];
+        // Set before the row count is noted: that announces nothing more, as no index is out of range any more. A change
+        // is announced only when selected rows went away; rows that only moved keep the same items selected (macOS 26.7.3
+        // and Mac OS X 10.14.4 post no selection change then).
+        if (selection != nil && ![selection isEqualToIndexSet: [self selectedRowIndexes]])
+            [self _setSelectedRowIndexes: selection announce: [selection count] < [[self selectedRowIndexes] count]];
         [self noteNumberOfRowsChanged];
 
         [[NSNotificationCenter defaultCenter]
@@ -579,12 +689,14 @@ static inline id childOfItemAtIndex(NSOutlineView *self, id item,
 }
 
 - (void) reloadData {
+    NS_EXTRA(NSOutlineView, self)->_reloadForgetsUnseenItems = YES;
     [self _resetMapTables];
     [self invalidateRowCache];
     [super reloadData];
 }
 
 - (void) reloadItem: (id) item reloadChildren: (BOOL) reloadChildren {
+    NS_EXTRA(NSOutlineView, self)->_reloadForgetsUnseenItems = YES;
     [self _resetMapTables];
     [self invalidateRowCache];
     [self noteNumberOfRowsChanged];
@@ -837,7 +949,7 @@ static inline id childOfItemAtIndex(NSOutlineView *self, id item,
 static void loadItemIntoMapTables(NSOutlineView *self, id item,
                                   NSUInteger *rowCountPtr,
                                   NSUInteger recursionLevel,
-                                  NSHashTable *removeItems)
+                                  NSMapTable *keptExpansionState)
 {
     NSInteger i,
             numberOfChildren = numberOfChildrenOfItemAndReload(self, item, YES);
@@ -845,22 +957,53 @@ static void loadItemIntoMapTables(NSOutlineView *self, id item,
     for (i = 0; i < numberOfChildren; ++i) {
         id child = childOfItemAtIndex(self, item, i);
 
-        NSHashRemove(removeItems, child);
+        retainItem(self, child);
+        if (child != nil) {
+            // The expansion state of an item from an earlier load, which is an equal object when the data source makes
+            // a new one per call, goes to the new table under this load's item: that one stays held. What no item
+            // of this load has is not kept, and its key is never asked for its hash again.
+            void *expansion;
+
+            if (NSMapMember(NS_EXTRA(NSOutlineView, self)->_itemToExpansionState, child, NULL, &expansion))
+                NSMapInsert(keptExpansionState, child, expansion);
+        }
 
         //   NSLog(@"got child %@ for row %d, level %d", child, *rowCountPtr,
         //   recursionLevel);
 
         NSMapInsert(NS_EXTRA(NSOutlineView, self)->_rowToItem, (void *) (*rowCountPtr), child);
-        NSMapInsert(NS_EXTRA(NSOutlineView, self)->_itemToRow, child, (void *) (*rowCountPtr));
-        NSMapInsert(NS_EXTRA(NSOutlineView, self)->_itemToParent, child, item);
-        NSMapInsert(NS_EXTRA(NSOutlineView, self)->_itemToLevel, child, (void *) recursionLevel);
+        if (child != nil) {
+            NSMapInsert(NS_EXTRA(NSOutlineView, self)->_itemToRow, child, (void *) (*rowCountPtr));
+            NSMapInsert(NS_EXTRA(NSOutlineView, self)->_itemToParent, child, item);
+            NSMapInsert(NS_EXTRA(NSOutlineView, self)->_itemToLevel, child, (void *) recursionLevel);
+        }
 
         (*rowCountPtr)++;
 
         if (isItemExpanded(self, child))
             loadItemIntoMapTables(self, child, rowCountPtr, recursionLevel + 1,
-                                  removeItems);
+                                  keptExpansionState);
     }
+}
+
+// A load that no reload asked for (an expand or a collapse rebuilt the rows) keeps the expansion state of the items it did
+// not see: they are below a collapsed item, so expanding that item again shows what was expanded under it. A reloadData or
+// reloadItem: forgets them, so after a reload the items below a collapsed item come back collapsed. Observed on macOS 26.7.3
+// and Mac OS X 10.14.4 (black-box). Test: tests/appkit-outline-view-expansion-state.m. Without strong references the old
+// items' addresses may have been reused, so nothing is kept then.
+static void keepExpansionStateOfHiddenItems(NSOutlineView *self, NSMapTable *keptExpansionState) {
+    if (NS_EXTRA(NSOutlineView, self)->_doesNotRetainItems)
+        return;
+    NSMapEnumerator state = NSEnumerateMapTable(NS_EXTRA(NSOutlineView, self)->_itemToExpansionState);
+    void *item, *expansion;
+
+    while (NSNextMapEnumeratorPair(&state, &item, &expansion)) {
+        if (item == NULL || NSMapMember(keptExpansionState, item, NULL, NULL))
+            continue;
+        retainItem(self, (id) item);
+        NSMapInsert(keptExpansionState, item, expansion);
+    }
+    NSEndMapTableEnumeration(&state);
 }
 
 - (void) loadRootItem {
@@ -870,31 +1013,38 @@ static void loadItemIntoMapTables(NSOutlineView *self, id item,
         return;
     NS_EXTRA(NSOutlineView, self)->_isBuildingCache = YES;
 
+    // The previous items stay alive until the new tables are built: the expansion state is keyed by them.
+    NSMutableArray *previousItems = NS_EXTRA(NSOutlineView, self)->_retainedItems;
+    NS_EXTRA(NSOutlineView, self)->_retainedItems = nil;
+    BOOL loaded = NO;
+
     [self _resetMapTables];
     NS_EXTRA(NSOutlineView, self)->_numberOfCachedRows = 0;
 
-    NSHashTable *removeItems =
-            NSCreateHashTable(NSNonOwnedPointerHashCallBacks, 0);
-
-    {
-        NSMapEnumerator state = NSEnumerateMapTable(NS_EXTRA(NSOutlineView, self)->_itemToExpansionState);
-        void *key, *value;
-
-        while (NSNextMapEnumeratorPair(&state, &key, &value))
-            NSHashInsert(removeItems, key);
-    }
+    NSMapTable *keptExpansionState = createItemKeyedTable(self, NSIntegerMapValueCallBacks);
 
     @try {
-        loadItemIntoMapTables(self, nil, &NS_EXTRA(NSOutlineView, self)->_numberOfCachedRows, 0, removeItems);
+        loadItemIntoMapTables(self, nil, &NS_EXTRA(NSOutlineView, self)->_numberOfCachedRows, 0, keptExpansionState);
+        if (!NS_EXTRA(NSOutlineView, self)->_reloadForgetsUnseenItems)
+            keepExpansionStateOfHiddenItems(self, keptExpansionState);
+        NS_EXTRA(NSOutlineView, self)->_reloadForgetsUnseenItems = NO;
 
-        NSHashEnumerator state = NSEnumerateHashTable(removeItems);
-        void *key;
-
-        while ((key = NSNextHashEnumeratorItem(&state)) != NULL)
-            NSMapRemove(NS_EXTRA(NSOutlineView, self)->_itemToExpansionState, key);
+        NSFreeMapTable(NS_EXTRA(NSOutlineView, self)->_itemToExpansionState);
+        NS_EXTRA(NSOutlineView, self)->_itemToExpansionState = keptExpansionState;
+        keptExpansionState = NULL;
         NS_EXTRA(NSOutlineView, self)->_rowCacheValid = YES;
+        loaded = YES;
     } @finally {
-        NSFreeHashTable(removeItems);
+        if (keptExpansionState != NULL)
+            NSFreeMapTable(keptExpansionState);
+        if (!loaded && previousItems != nil) {
+            // The data source threw: the expansion state was not replaced, so it is still keyed by the old items.
+            if (NS_EXTRA(NSOutlineView, self)->_retainedItems != nil)
+                [previousItems addObjectsFromArray: NS_EXTRA(NSOutlineView, self)->_retainedItems];
+            [NS_EXTRA(NSOutlineView, self)->_retainedItems release];
+            NS_EXTRA(NSOutlineView, self)->_retainedItems = previousItems;
+        } else
+            [previousItems release];
         NS_EXTRA(NSOutlineView, self)->_isBuildingCache = NO;
     }
 }
@@ -958,12 +1108,14 @@ static void loadItemIntoMapTables(NSOutlineView *self, id item,
     NSTableColumn *tableColumn = [_tableColumns objectAtIndex: column];
 
     if (tableColumn == _outlineTableColumn) {
-        NSCell *dataCell = [tableColumn dataCellForRow: row];
+        NSCell *dataCell = [self _dataCellForTableColumn: tableColumn row: row fromDelegate: NULL];
+        CGFloat colMaxX = NSMaxX(cellRect);
         CGFloat indentPixels = [self levelForRow: row] * NS_EXTRA(NSOutlineView, self)->_indentationPerLevel;
+        CGFloat inset = (indentPixels + _standardRowHeight) + _intercellSpacing.width;
+        CGFloat availableWidth = MAX(0.0, cellRect.size.width - inset);
         CGFloat cellWidth;
 
-        cellRect.origin.x +=
-                (indentPixels + _standardRowHeight) + _intercellSpacing.width;
+        cellRect.origin.x = MIN(cellRect.origin.x + inset, colMaxX);
 
         // instead, give the delegate an opportunity to provide the cell width.
         // (i was keying on attributed string value width, but this broke when i
@@ -979,8 +1131,7 @@ static void loadItemIntoMapTables(NSOutlineView *self, id item,
         } else {
 #if 1
             // this is more NSTableView-ish behavior.
-            cellWidth =
-                    cellRect.size.width - (indentPixels + _standardRowHeight);
+            cellWidth = availableWidth;
 #else
             [dataCell setObjectValue: objectValue];
 
@@ -994,9 +1145,7 @@ static void loadItemIntoMapTables(NSOutlineView *self, id item,
         if (column == _editedColumn && row == _editedRow)
             cellWidth += NS_EXTRA(NSOutlineView, self)->_editingCellPadding;
 
-        cellRect.size.width =
-                MIN(cellWidth,
-                    cellRect.size.width - (indentPixels + _standardRowHeight));
+        cellRect.size.width = MAX(0.0, MIN(cellWidth, availableWidth));
     }
 
     return cellRect;
@@ -1138,6 +1287,12 @@ static void loadItemIntoMapTables(NSOutlineView *self, id item,
     return [_delegate outlineView: self viewForTableColumn: column item: [self itemAtRow: row]];
 }
 
+- (NSCell *) _delegateDataCellForTableColumn: (NSTableColumn *) column row: (NSInteger) row {
+    if (![_delegate respondsToSelector: @selector(outlineView:dataCellForTableColumn:item:)])
+        return nil;
+    return [_delegate outlineView: self dataCellForTableColumn: column item: [self itemAtRow: row]];
+}
+
 // The row views of an outline view come from its delegate's item methods.
 - (NSTableRowView *) _delegateRowViewForRow: (NSInteger) row {
     if ([_delegate respondsToSelector: @selector(outlineView:rowViewForItem:)])
@@ -1181,9 +1336,14 @@ static void loadItemIntoMapTables(NSOutlineView *self, id item,
     NSRect outlineCellFrame = [self _drawingFrameOfOutlineCellAtRow: row];
     if (NSIsEmptyRect(outlineCellFrame))
         return;
+    NSInteger outlineCol = [_tableColumns indexOfObjectIdenticalTo: _outlineTableColumn];
+    NSRect colClip = outlineCol != NSNotFound ? [self rectOfColumn: outlineCol] : NSZeroRect;
     [_markerCell setState: isItemExpanded(self, item) ? NSOnState : NSOffState];
     [_markerCell setControlView: self];
+    [NSGraphicsContext saveGraphicsState];
+    NSRectClip(colClip);
     [_markerCell drawWithFrame: outlineCellFrame inView: self];
+    [NSGraphicsContext restoreGraphicsState];
 }
 
 - (void) drawRow: (NSInteger) row clipRect: (NSRect) rect {
@@ -1225,9 +1385,12 @@ static void loadItemIntoMapTables(NSOutlineView *self, id item,
         } else {
             NSCell *dataCell = [self preparedCellAtColumn: drawThisColumn
                                                       row: row];
-            [dataCell drawWithFrame: [self _drawingFrameOfCellAtColumn: drawThisColumn
-                                                                   row: row]
-                             inView: self];
+            NSRect cellRect = [self _drawingFrameOfCellAtColumn: drawThisColumn
+                                                            row: row];
+            [NSGraphicsContext saveGraphicsState];
+            NSRectClip(cellRect);
+            [dataCell drawWithFrame: cellRect inView: self];
+            [NSGraphicsContext restoreGraphicsState];
         }
 
         // Marker cell is drawn after data cell so it is on top
@@ -1259,7 +1422,10 @@ static void loadItemIntoMapTables(NSOutlineView *self, id item,
                                                   item: item];
 
                     [_markerCell setControlView: self];
+                    [NSGraphicsContext saveGraphicsState];
+                    NSRectClip([self rectOfColumn: drawThisColumn]);
                     [_markerCell drawWithFrame: outlineCellFrame inView: self];
+                    [NSGraphicsContext restoreGraphicsState];
                 }
             }
         }
@@ -1295,6 +1461,62 @@ static void loadItemIntoMapTables(NSOutlineView *self, id item,
     }
 
     [super mouseDown: event];
+}
+
+// Arrow keys on the selected rows: Right expands, Left collapses and, on a row
+// that is not expanded, selects its parent; with Option the children go too.
+- (void) _expandSelection: (BOOL) expand children: (BOOL) children {
+    NSMutableArray *items = [NSMutableArray array];
+
+    // Collect the items first: expanding or collapsing moves the rows
+    for (NSUInteger row = [[self selectedRowIndexes] firstIndex]; row != NSNotFound;
+         row = [[self selectedRowIndexes] indexGreaterThanIndex: row]) {
+        id item = [self itemAtRow: row];
+
+        if (item != nil)
+            [items addObject: item];
+    }
+
+    BOOL changed = NO;
+
+    for (id item in items) {
+        if (![self isExpandable: item])
+            continue;
+        // An item that is already expanded stays as it is, with Option too (black-box observation on macOS 26.7.3
+        // and Mac OS X 10.14.4; tests/appkit-outline-view-arrow-keys.m)
+        if (expand && ![self isItemExpanded: item]) {
+            [self expandItem: item expandChildren: children];
+            changed = YES;
+        } else if (!expand && [self isItemExpanded: item]) {
+            [self collapseItem: item collapseChildren: children];
+            changed = YES;
+        }
+    }
+    if (changed || expand || [items count] != 1)
+        return;
+
+    id parent = [self parentForItem: [items objectAtIndex: 0]];
+    NSInteger parentRow = parent != nil ? [self rowForItem: parent] : -1;
+
+    if (parentRow >= 0 && [self delegateSelectionShouldChange] &&
+        [self _userSelectRowIndexes: [NSIndexSet indexSetWithIndex: parentRow] byExtendingSelection: NO])
+        [self scrollRowToVisible: parentRow];
+}
+
+- (void) keyDown: (NSEvent *) event {
+    NSString *characters = [event charactersIgnoringModifiers];
+    NSEventModifierFlags flags = [event modifierFlags] & NSEventModifierFlagDeviceIndependentFlagsMask;
+    NSEventModifierFlags others = NSEventModifierFlagShift | NSEventModifierFlagControl | NSEventModifierFlagCommand;
+
+    if ([characters length] == 1 && !(flags & others)) {
+        unichar key = [characters characterAtIndex: 0];
+
+        if (key == NSRightArrowFunctionKey || key == NSLeftArrowFunctionKey) {
+            [self _expandSelection: key == NSRightArrowFunctionKey children: (flags & NSEventModifierFlagOption) != 0];
+            return;
+        }
+    }
+    [super keyDown: event];
 }
 
 //

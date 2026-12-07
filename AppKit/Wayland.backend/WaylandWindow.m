@@ -512,9 +512,13 @@ static void sendRequest(struct wl_proxy *proxy, uint32_t opcode, uint32_t flags)
         [delegate platformWindowDeactivated: self checkForAppDeactivation: NO];
 }
 
-// Whether the window was asked to become the key window, is shown, and the compositor has not activated it yet.
+// Whether the window is shown and the focus it is about to have has not reached the application: it was asked to become
+// the key window and the compositor has not activated it yet, or the compositor activated it and the report to the
+// NSWindow is still queued. The report runs from a block of the display, so a resign that another window's
+// deactivation scheduled on the run loop can run first and finds the window inactive.
 - (BOOL) awaitsActivation {
-    return _keyRequested && _shouldBeMapped && !_activated && !_invalidated;
+    return _shouldBeMapped && !_invalidated &&
+           (_pendingActivationReports > 0 || (_keyRequested && !_activated));
 }
 
 // The compositor activated the window, or it is the key window of a window that is never shown: it comes first in the
@@ -759,6 +763,7 @@ static void sendRequest(struct wl_proxy *proxy, uint32_t opcode, uint32_t flags)
     _mapDeferred = NO;
     _popupWaitingForParent = NO;
     _keyRequested = NO;
+    _pendingActivationReports = 0;
     if (!_mapped)
         return;
 
@@ -1858,6 +1863,7 @@ static void WaylandWindowToplevelEvent(CGSWindow *window, const CGSToplevelEvent
         [self updateSizeLimits];
     }
     int32_t width, height;
+    BOOL leavingFullscreen = _fullscreenTracker.active && !_pendingFullscreen;
     WaylandFullscreenConfigure(&_fullscreenTracker, _pendingFullscreen,
             WaylandFullscreenRound(_frame.size.width), WaylandFullscreenRound(_frame.size.height),
             _pendingWidth - (_clientDecorated ? 2 * WaylandBorder : 0),
@@ -1906,8 +1912,11 @@ static void WaylandWindowToplevelEvent(CGSWindow *window, const CGSToplevelEvent
     // resizes the window to another size is obeyed, also back to a size of the past. Where the size is binding
     // (xdg-shell says so for maximized and fullscreen windows; the compositors we know lay a tiled window or one that
     // is being resized out at the configured size) the size is always taken. Neither is a configure that was
-    // received before the commit of the size the application set with -setFrame: (see -configured:).
-    BOOL binding = _popupParent != nil || _pendingFullscreen || _pendingMaximized || _pendingTiled || _pendingResizing;
+    // received before the commit of the size the application set with -setFrame: (see -configured:). The size a
+    // window goes back to when it leaves fullscreen is taken too: it may be the size of the last commit, when the
+    // window left fullscreen before it committed at the fullscreen size.
+    BOOL binding = _popupParent != nil || _pendingFullscreen || leavingFullscreen || _pendingMaximized || _pendingTiled ||
+            _pendingResizing;
     CGSize committed = [_cgsWindow presentedBackingLogicalSize];
     BOOL known = committed.width > 0 && _pendingWidth == (int32_t) committed.width && _pendingHeight == (int32_t) committed.height;
     BOOL appSizeNewer = !binding && _pendingOlderThanAppSize;
@@ -1958,12 +1967,19 @@ static void WaylandWindowToplevelEvent(CGSWindow *window, const CGSToplevelEvent
     BOOL activated = _pendingActivated;
     // The compositor answered a request for the focus without activating the window (it may refuse, or give the
     // focus elsewhere): the window no longer awaits the activation. The first configure only maps the window.
-    if (!firstConfigure && !activated)
+    if (!firstConfigure && !activated) {
         _keyRequested = NO;
+        _pendingActivationReports = 0;
+    }
     _activated = activated;
 
     if (firstConfigure || sized || moved || activationChanged || decorationChanged) {
+        BOOL reportsActivation = activationChanged && activated;
+        if (reportsActivation)
+            _pendingActivationReports++;
         [_display performAfterDispatch: ^{
+          if (reportsActivation && self->_pendingActivationReports > 0)
+              self->_pendingActivationReports--;
           NSWindow *delegate = self->_delegate;
           if (delegate == nil)
               return;

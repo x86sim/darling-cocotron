@@ -61,6 +61,8 @@ NS_ASSUME_NONNULL_BEGIN
         NSMenuItemBadge *_badge;
         BOOL _isSectionHeader;
         NSImage *_actionImage;
+        NSString *_keyEquivalentDisplayOverride;
+        NSImage *_highlightedImage;
     NS_EXTRA_IVARS_END(NSMenuItem)
 }
 
@@ -68,6 +70,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 @property(getter=isAlternate) BOOL alternate;
 @property BOOL allowsKeyEquivalentWhenHidden;
+@property BOOL allowsAutomaticKeyEquivalentLocalization API_AVAILABLE(macos(12.0));
+@property BOOL allowsAutomaticKeyEquivalentMirroring API_AVAILABLE(macos(12.0));
 @property(nullable, retain) NSView *view;
 @property(nullable, retain) NSMenuItemBadge *badge;
 
@@ -83,6 +87,7 @@ NS_ASSUME_NONNULL_BEGIN
 // The item whose submenu holds this item, nil for an item of a top-level menu.
 @property(nullable, readonly, nonatomic) NSMenuItem *parentItem;
 @property(nonatomic, copy) NSString *title;
+@property(nullable, nonatomic, copy) NSString *subtitle API_AVAILABLE(macos(14.4));
 @property(nullable, nonatomic, copy) NSAttributedString *attributedTitle;
 - (null_unspecified NSString *) mnemonic;
 @property(nonatomic) unsigned mnemonicLocation;
@@ -114,6 +119,10 @@ NS_ASSUME_NONNULL_BEGIN
 - (null_unspecified NSString *) _keyEquivalentDescription;
 
 - (null_unspecified NSString *) _mainMenuTitle;
+
+// Private: shown in place of -image while the item is highlighted.
+- (nullable NSImage *) _highlightedImage;
+- (void) _setHighlightedImage: (nullable NSImage *) image;
 
 @end
 

@@ -33,10 +33,40 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 + (BOOL) _reservesMenuStripForStyleMask: (NSUInteger) styleMask;
 @end
 
+static void fillThemeBackground(NSWindow *window, NSRect rect) {
+    NSColor *bg = [window backgroundColor];
+    if (bg == nil)
+        bg = [window isOpaque] ? [NSColor windowBackgroundColor] : [NSColor clearColor];
+    if ([bg alphaComponent] < 1.0) {
+        if (![window isOpaque]) {
+            [bg setFill];
+            NSRectFillUsingOperation(rect, NSCompositingOperationCopy);
+        } else {
+            [[NSColor windowBackgroundColor] setFill];
+            NSRectFill(rect);
+            if ([bg alphaComponent] > 0.0) {
+                [bg setFill];
+                NSRectFillUsingOperation(rect, NSCompositingOperationSourceOver);
+            }
+        }
+    } else {
+        [bg setFill];
+        NSRectFill(rect);
+    }
+}
+
 @implementation NSThemeFrame
 
+// The frame view is opaque when the window's background colour is opaque, whatever the window's
+// own isOpaque says (black-box observation on macOS 10.14.4 and 26.7.3: windowBackgroundColor
+// gives YES and clearColor or a translucent colour give NO, for opaque and non-opaque windows
+// alike).
 - (BOOL) isOpaque {
-    return YES;
+    NSColor *background = [[self window] backgroundColor];
+
+    if (background == nil)
+        return [[self window] isOpaque];
+    return [background alphaComponent] >= 1.0;
 }
 
 - (NSWindowBorderType) windowBorderType {
@@ -54,37 +84,36 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 
 - (void) drawRect: (NSRect) rect {
     NSRect bounds = [self bounds];
-    CGFloat cheatSheet = 0;
-
-    [[[self window] backgroundColor] setFill];
-    NSRectFill(rect);
 
     switch (_borderType) {
     case NSNoBorder:
+        fillThemeBackground([self window], rect);
         return;
 
     case NSWindowToolTipBorderType:
+        fillThemeBackground([self window], rect);
         [[NSColor blackColor] setStroke];
         NSFrameRect(bounds);
-        bounds = NSInsetRect(bounds, 1, 1);
-        cheatSheet = 1;
-        break;
+        return;
 
     case NSWindowSheetBorderType:
-        NSDrawButton(bounds, bounds);
-        bounds = NSInsetRect(bounds, 2, 2);
-        cheatSheet = 2;
-        break;
+        // A hairline around the sheet where its content leaves the frame uncovered. The window system draws the
+        // sheet's frame and shadow; one that draws none (a compositor without decorations) leaves the sheet
+        // without an edge over a background of its own colour. A raised button bevel (black on two sides) is a
+        // look no current system has.
+        fillThemeBackground([self window], rect);
+        [[[NSColor blackColor] colorWithAlphaComponent: 0.25] setFill];
+        NSRectFillUsingOperation(NSMakeRect(NSMinX(bounds), NSMinY(bounds), NSWidth(bounds), 1),
+                                 NSCompositingOperationSourceOver);
+        NSRectFillUsingOperation(NSMakeRect(NSMinX(bounds), NSMaxY(bounds) - 1, NSWidth(bounds), 1),
+                                 NSCompositingOperationSourceOver);
+        NSRectFillUsingOperation(NSMakeRect(NSMinX(bounds), NSMinY(bounds) + 1, 1, NSHeight(bounds) - 2),
+                                 NSCompositingOperationSourceOver);
+        NSRectFillUsingOperation(NSMakeRect(NSMaxX(bounds) - 1, NSMinY(bounds) + 1, 1, NSHeight(bounds) - 2),
+                                 NSCompositingOperationSourceOver);
+        return;
     }
-
-    if ([[self window] isSheet])
-        bounds.size.height += cheatSheet;
-
-    NSRect contentRect = NSIntersectionRect(rect, bounds);
-    if (!NSIsEmptyRect(contentRect)) {
-        [[[self window] backgroundColor] setFill];
-        NSRectFill(contentRect);
-    }
+    fillThemeBackground([self window], rect);
 }
 
 - (void) resizeSubviewsWithOldSize: (NSSize) oldSize {

@@ -19,6 +19,8 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 
 #import "NSCustomResource.h"
 #import <AppKit/NSImage.h>
+#import <AppKit/NSNibLoading.h>
+#import <Foundation/NSBundle.h>
 #import <Foundation/NSException.h>
 #import <Foundation/NSKeyedArchiver.h>
 #import <Foundation/NSString.h>
@@ -40,6 +42,22 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
     return self;
 }
 
+// A value the resource does not have is left out, as an archive made without it.
+- (void) encodeWithCoder: (NSCoder *) coder {
+    if ([coder allowsKeyedCoding]) {
+        if (_className != nil)
+            [coder encodeObject: _className forKey: @"NSClassName"];
+        if (_resourceName != nil)
+            [coder encodeObject: _resourceName forKey: @"NSResourceName"];
+        if (_catalogName != nil)
+            [coder encodeObject: _catalogName forKey: @"NSCatalogName"];
+        if (_symbolConfiguration != nil)
+            [coder encodeObject: _symbolConfiguration forKey: @"NSImageSymbolConfiguration"];
+    } else {
+        [coder encodeValuesOfObjCTypes:"@@", &_className, &_resourceName];
+    }
+}
+
 - (void) dealloc {
     [_className release];
     [_resourceName release];
@@ -58,6 +76,16 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
     return image;
 }
 
+// An image that +imageNamed: does not find is looked up in the bundle that holds the nib, so a plug-in bundle
+// (a preference pane) finds its own images. Observed on macOS 26.7.3 and 10.14.4 with a plug-in bundle whose
+// nib names an image only the bundle has and an image both AppKit and the bundle have: the bundle's image is
+// found by -loadNibNamed:owner:topLevelObjects: on both and by +loadNibFile:externalNameTable:withZone: on 26.7.3
+// only (10.14.4 leaves that image empty, which this goes beyond), and the AppKit image wins for the name both
+// have, which is the order here. Test: tests/appkit-nib-custom-resource-bundle.m.
+- (NSImage *) _imageInNibBundle {
+    return [[NSBundle currentNibLoadingBundle] imageForResource: _resourceName];
+}
+
 - awakeAfterUsingCoder: (NSCoder *) coder {
     if ([_className isEqualToString: @"NSImage"] && [_catalogName isEqualToString: @"system"]) {
         NSImage *image = [self _systemSymbolImage];
@@ -67,6 +95,9 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
         }
     } else if ([_className isEqualToString: @"NSImage"]) {
         NSImage *image = [NSImage imageNamed: _resourceName];
+
+        if (image == nil)
+            image = [self _imageInNibBundle];
 
         if ([_resourceName hasSuffix: @"Template"])
             [image setTemplate: YES];

@@ -31,6 +31,8 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 #import <AppKit/NSToolbar.h>
 #import <AppKit/NSToolbarItem.h>
 #import <AppKit/NSToolbarItemView.h>
+#import <AppKit/NSToolbarView.h>
+#import <Foundation/NSSet.h>
 
 const NSToolbarItemIdentifier NSToolbarCustomizeToolbarItemIdentifier =
         @"NSToolbarCustomizeToolbarItem";
@@ -243,17 +245,22 @@ extern NSSize _NSToolbarIconSizeSmall;
 }
 
 - (void) dealloc {
-    [NS_EXTRA(NSToolbarItem, self)->_itemIdentifier release];
-    NS_EXTRA(NSToolbarItem, self)->_toolbar = nil;
-    [NS_EXTRA(NSToolbarItem, self)->_enclosingView setToolbarItem: nil];
-    [NS_EXTRA(NSToolbarItem, self)->_enclosingView release];
-    [NS_EXTRA(NSToolbarItem, self)->_toolTip release];
-    [NS_EXTRA(NSToolbarItem, self)->_image release];
-    [NS_EXTRA(NSToolbarItem, self)->_label release];
-    [NS_EXTRA(NSToolbarItem, self)->_paletteLabel release];
-    [NS_EXTRA(NSToolbarItem, self)->_menuFormRepresentation release];
-    [NS_EXTRA(NSToolbarItem, self)->_view release];
-    [NS_EXTRA(NSToolbarItem, self)->_badge release];
+    if (NS_EXTRA_ALLOCATED(NSToolbarItem, self)) {
+        [NS_EXTRA(NSToolbarItem, self)->_itemIdentifier release];
+        NS_EXTRA(NSToolbarItem, self)->_toolbar = nil;
+        [NS_EXTRA(NSToolbarItem, self)->_enclosingView setToolbarItem: nil];
+        [NS_EXTRA(NSToolbarItem, self)->_enclosingView release];
+        [NS_EXTRA(NSToolbarItem, self)->_toolTip release];
+        [NS_EXTRA(NSToolbarItem, self)->_image release];
+        [NS_EXTRA(NSToolbarItem, self)->_label release];
+        [NS_EXTRA(NSToolbarItem, self)->_paletteLabel release];
+        [NS_EXTRA(NSToolbarItem, self)->_menuFormRepresentation release];
+        [NS_EXTRA(NSToolbarItem, self)->_view release];
+        [NS_EXTRA(NSToolbarItem, self)->_badge release];
+        [NS_EXTRA(NSToolbarItem, self)->_title release];
+        [NS_EXTRA(NSToolbarItem, self)->_possibleLabels release];
+        [NS_EXTRA(NSToolbarItem, self)->_backgroundTintColor release];
+    }
     NS_EXTRA_FREE(NSToolbarItem, self);
     [super dealloc];
 }
@@ -285,7 +292,11 @@ static NSView *copyToolbarItemView(NSView *view) {
             initWithFrame: [NS_EXTRA(NSToolbarItem, self)->_enclosingView frame]];
     [NS_EXTRA(NSToolbarItem, copy)->_enclosingView setToolbarItem: copy];
     [NS_EXTRA(NSToolbarItem, copy)->_enclosingView setSubview: NS_EXTRA(NSToolbarItem, copy)->_view];
+    [NS_EXTRA(NSToolbarItem, copy)->_enclosingView setHidden: NS_EXTRA(NSToolbarItem, copy)->_hidden];
     NS_EXTRA(NSToolbarItem, copy)->_badge = [NS_EXTRA(NSToolbarItem, self)->_badge retain];
+    NS_EXTRA(NSToolbarItem, copy)->_title = [NS_EXTRA(NSToolbarItem, self)->_title copy];
+    NS_EXTRA(NSToolbarItem, copy)->_possibleLabels = [NS_EXTRA(NSToolbarItem, self)->_possibleLabels copy];
+    NS_EXTRA(NSToolbarItem, copy)->_backgroundTintColor = [NS_EXTRA(NSToolbarItem, self)->_backgroundTintColor copy];
 
     return copy;
 }
@@ -335,10 +346,12 @@ static NSView *copyToolbarItemView(NSView *view) {
     return NS_EXTRA(NSToolbarItem, self)->_view;
 }
 
-// The size of an item whose view brings its own: the view's intrinsic content size, or
-// its frame in a dimension without one. On macOS an item with a view and no explicit
-// minimum and maximum size reports that size as both (black-box observation on macOS
-// 26.7.3, tests/appkit-toolbar-item-view-sizes.m).
+// The size of an item whose view brings its own: the view's intrinsic content size, or in a dimension without
+// one the size its constraints fit it to, or else its frame. Black-box observation on macOS 26.7.3: a view sized
+// by width and height constraints gets that size whether or not it translates its autoresizing mask (also with an
+// empty frame); a view that translates its mask, has a 200 x 30 frame and a subview that fits it to 50 x 10 gets
+// 50 x 10; a view without constraints gets its frame (tests/appkit-toolbar-item-view-constraint-size.m,
+// tests/appkit-toolbar-item-view-sizes.m).
 - (BOOL) _sizeFollowsView {
     return NS_EXTRA(NSToolbarItem, self)->_view != nil && !NS_EXTRA(NSToolbarItem, self)->_hasExplicitSizes;
 }
@@ -347,10 +360,13 @@ static NSView *copyToolbarItemView(NSView *view) {
     NSView *view = NS_EXTRA(NSToolbarItem, self)->_view;
     NSSize size = [view intrinsicContentSize];
     NSSize frameSize = [view frame].size;
-    if (size.width == NSViewNoIntrinsicMetric)
-        size.width = frameSize.width;
-    if (size.height == NSViewNoIntrinsicMetric)
-        size.height = frameSize.height;
+    BOOL fitWidth = size.width == NSViewNoIntrinsicMetric;
+    BOOL fitHeight = size.height == NSViewNoIntrinsicMetric;
+    NSSize fitting = fitWidth || fitHeight ? [view fittingSize] : NSZeroSize;
+    if (fitWidth)
+        size.width = fitting.width > 0 ? fitting.width : frameSize.width;
+    if (fitHeight)
+        size.height = fitting.height > 0 ? fitting.height : frameSize.height;
     return size;
 }
 
@@ -813,6 +829,69 @@ static NSView *copyToolbarItemView(NSView *view) {
     }
 
     return self;
+}
+
+- (BOOL) isHidden {
+    return NS_EXTRA(NSToolbarItem, self)->_hidden;
+}
+
+- (void) setHidden: (BOOL) hidden {
+    BOOL changed = !NS_EXTRA(NSToolbarItem, self)->_hidden != !hidden;
+    NS_EXTRA(NSToolbarItem, self)->_hidden = hidden;
+    [[self _enclosingView] setHidden: hidden];
+    if (changed && NS_EXTRA(NSToolbarItem, self)->_toolbar != nil)
+        [(NSToolbarView *) [NS_EXTRA(NSToolbarItem, self)->_toolbar _view] layoutViews];
+}
+
+- (BOOL) isNavigational {
+    return NS_EXTRA(NSToolbarItem, self)->_navigational;
+}
+
+- (void) setNavigational: (BOOL) navigational {
+    NS_EXTRA(NSToolbarItem, self)->_navigational = navigational;
+}
+
+- (NSString *) title {
+    NSString *title = NS_EXTRA(NSToolbarItem, self)->_title;
+    return title != nil ? title : @"";
+}
+
+- (void) setTitle: (NSString *) title {
+    title = [title copy];
+    [NS_EXTRA(NSToolbarItem, self)->_title release];
+    NS_EXTRA(NSToolbarItem, self)->_title = title;
+    NSView *view = NS_EXTRA(NSToolbarItem, self)->_view;
+    if ([view respondsToSelector: @selector(setTitle:)])
+        [(id) view setTitle: title != nil ? title : @""];
+}
+
+- (NSSet<NSString *> *) possibleLabels {
+    NSSet *labels = NS_EXTRA(NSToolbarItem, self)->_possibleLabels;
+    return labels != nil ? labels : [NSSet set];
+}
+
+- (void) setPossibleLabels: (NSSet<NSString *> *) labels {
+    labels = [labels copy];
+    [NS_EXTRA(NSToolbarItem, self)->_possibleLabels release];
+    NS_EXTRA(NSToolbarItem, self)->_possibleLabels = labels;
+}
+
+- (NSColor *) backgroundTintColor {
+    return NS_EXTRA(NSToolbarItem, self)->_backgroundTintColor;
+}
+
+- (void) setBackgroundTintColor: (NSColor *) color {
+    color = [color copy];
+    [NS_EXTRA(NSToolbarItem, self)->_backgroundTintColor release];
+    NS_EXTRA(NSToolbarItem, self)->_backgroundTintColor = color;
+}
+
+- (NSToolbarItemStyle) style {
+    return NS_EXTRA(NSToolbarItem, self)->_style;
+}
+
+- (void) setStyle: (NSToolbarItemStyle) style {
+    NS_EXTRA(NSToolbarItem, self)->_style = style;
 }
 @end
 

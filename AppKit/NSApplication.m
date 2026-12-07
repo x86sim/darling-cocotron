@@ -49,7 +49,9 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 #import <AppKit/NSToolTipWindow.h>
 #import <AppKit/NSSystemInfoPanel.h>
 #import <AppKit/NSWindow-Private.h>
+#import <AppKit/NSWindowController.h>
 #import <AppKit/NSWorkspace.h>
+#import <CoreGraphics/CGSNativeConnection.h>
 #import <CoreGraphics/CGSServerSPI.h>
 #import <CoreGraphics/CoreGraphicsPrivate.h>
 #import <HIToolbox/CarbonEvents.h>
@@ -1796,7 +1798,8 @@ static void applicationDelegateNotifications(NSDelegateNotification notes[16]) {
 // Test: tests/appkit-terminate-after-last-window.sh, the "panel left over",
 // "borderless window left over" and "miniaturized window" cases.
 static BOOL windowCountsAsApplicationWindow(NSWindow *window) {
-    if ([window isKindOfClass: [NSPanel class]] || [window isSheet] ||
+    // anything may post NSWindowWillCloseNotification; only windows count.
+    if (![window isKindOfClass: [NSWindow class]] || [window isKindOfClass: [NSPanel class]] || [window isSheet] ||
         [window isKindOfClass: [NSToolTipWindow class]] ||
         [window isKindOfClass: NSClassFromString(@"NSMenuBarWindow")] ||
         [window isKindOfClass: NSClassFromString(@"NSWindowDragImageWindow")])
@@ -2105,48 +2108,168 @@ static BOOL terminateAfterLastWindowClosedSetting(void) {
     _NSEventQueuePost(event, atStart);
 }
 
-- _searchForAction: (SEL) action responder: target {
-    // Search a responder chain
+// A responder that implements the action is the target. Otherwise its supplemental target, if it names one, is.
+// QUIRK: a supplemental target that does not implement the action (the responder itself included) raises
+// NSInternalInconsistencyException instead of being skipped. Not documented. Evidence: black-box observation on
+// macOS 26.7.3 and 10.14.4 (tier 2). Test: tests/appkit-target-for-action.m
+static id targetOrSupplemental(id obj, SEL action, id sender) {
+    if (obj == nil || action == NULL)
+        return nil;
+    if ([obj respondsToSelector: action])
+        return obj;
+    if ([obj respondsToSelector: @selector(supplementalTargetForAction:sender:)]) {
+        id supp = [obj supplementalTargetForAction: action sender: sender];
+        if (supp != nil) {
+            if (![supp respondsToSelector: action])
+                [NSException raise: NSInternalInconsistencyException
+                            format: @"Supplemental target %@ does not respond to selector %@",
+                                    NSStringFromClass([supp class]), NSStringFromSelector(action)];
+            return supp;
+        }
+    }
+    return nil;
+}
+
+// QUIRK: the window's delegate, the controller's document, the application delegate, the document controller and a
+// window controller that is not in the window's responder chain are asked whether they implement the action; their
+// supplemental targets are not consulted. A window controller in the chain is a responder like the others there.
+// Not documented. Evidence: black-box observation on macOS 26.7.3 and 10.14.4, x86_64 (tier 2).
+// Test: tests/appkit-target-for-action.m
+static id directTarget(id obj, SEL action) {
+    return (obj != nil && action != NULL && [obj respondsToSelector: action]) ? obj : nil;
+}
+
+// Whether a responder chain that starts at start passes through obj.
+static BOOL responderChainContains(id start, id obj) {
+    for (int steps = 0; start != nil && steps < 4096; steps++) {
+        if (start == obj)
+            return YES;
+        if (![start respondsToSelector: @selector(nextResponder)])
+            break;
+        start = [start nextResponder];
+    }
+    return NO;
+}
+
+- _searchForAction: (SEL) action
+         responder: target
+            sender: sender
+      sawResponder: (id) needle
+               saw: (BOOL *) sawOut {
+    // Search a responder chain, consulting supplementalTargetForAction:sender:
+    // on each responder before advancing to nextResponder.
+    id stackSeen[32];
+    int stackCount = 0;
+    CFMutableSetRef heapSeen = NULL;
+    id result = nil;
 
     while (target != nil) {
-
-        if ([target respondsToSelector: action])
-            return target;
-
-        if ([target respondsToSelector: @selector(nextResponder)])
-            target = [target nextResponder];
-        else
+        BOOL seen = NO;
+        for (int i = 0; i < stackCount; i++) {
+            if (stackSeen[i] == target) {
+                seen = YES;
+                break;
+            }
+        }
+        if (!seen && heapSeen != NULL)
+            seen = CFSetContainsValue(heapSeen, (const void *)target);
+        if (seen)
             break;
+
+        if (stackCount < 32)
+            stackSeen[stackCount++] = target;
+        else {
+            if (heapSeen == NULL)
+                heapSeen = CFSetCreateMutable(NULL, 0, NULL);
+            if (heapSeen != NULL)
+                CFSetAddValue(heapSeen, (const void *)target);
+        }
+
+        if (needle != nil && target == needle && sawOut != NULL)
+            *sawOut = YES;
+
+        // The window controller follows its window in the chain and is asked like any responder there, its
+        // supplemental target included (see the QUIRK at directTarget).
+        id match = targetOrSupplemental(target, action, sender);
+        if (match != nil) {
+            result = match;
+            break;
+        }
+
+        if (![target respondsToSelector: @selector(nextResponder)])
+            break;
+
+        target = [target nextResponder];
+    }
+
+    if (heapSeen != NULL)
+        CFRelease(heapSeen);
+    return result;
+}
+
+- _searchForAction: (SEL) action responder: target sender: sender {
+    return [self _searchForAction: action
+                        responder: target
+                           sender: sender
+                     sawResponder: nil
+                              saw: NULL];
+}
+
+- _searchForAction: (SEL) action responder: target {
+    return [self _searchForAction: action responder: target sender: nil];
+}
+
+- _searchForAction: (SEL) action window: (NSWindow *) window sender: sender {
+    if (window == nil)
+        return nil;
+
+    BOOL sawWindow = NO;
+    id check = [self _searchForAction: action
+                            responder: [window firstResponder]
+                               sender: sender
+                         sawResponder: window
+                                  saw: &sawWindow];
+    if (check != nil)
+        return check;
+
+    if (!sawWindow) {
+        check = [self _searchForAction: action responder: window sender: sender];
+        if (check != nil)
+            return check;
+    }
+
+    // QUIRK: the window controller is the next responder of its window, and after the responder chain the search
+    // visits the window's delegate and then the controller's document. Not documented. Evidence: black-box
+    // observation on macOS 26.7.3 and 10.14.4 (tier 2): with the default next responder the order is window, window
+    // controller, delegate, document; a window whose next responder was replaced reaches the delegate before the
+    // controller. By default the window controller makes itself the window's next responder (-[NSWindowController
+    // setWindow:]), so the controller is found by the chain walk above; one that is not in the chain is asked after
+    // the delegate.
+    // Test: tests/appkit-target-for-action.m
+    id delegate = [window delegate];
+    NSWindowController *wc = [window windowController];
+    check = directTarget(delegate, action);
+    if (check != nil)
+        return check;
+
+    if (wc != nil && !responderChainContains([window firstResponder], wc) && !responderChainContains(window, wc)) {
+        check = directTarget(wc, action);
+        if (check != nil)
+            return check;
+    }
+
+    id doc = [wc document];
+    if (doc != nil && doc != delegate) {
+        check = directTarget(doc, action);
+        if (check != nil)
+            return check;
     }
 
     return nil;
 }
 
 - _searchForAction: (SEL) action window: (NSWindow *) window {
-    // Search a windows responder chain and window
-    // The window check is done seperately from the responder chain
-    // in case the responder chain is broken
-
-    // FIXME: should a windows delegate and windowController be checked if a
-    // window is found in a responder chain too ? Document based facts:
-    //  An NSWindow's next responder should be the window controller
-    //  An NSWindow's delegate should be the document
-    // - This probably means the windowController check is duplicative, but need
-    // to make the next responder is window controller
-
-    id check = [self _searchForAction: action
-                            responder: [window firstResponder]];
-
-    if (check != nil)
-        return check;
-
-    if ([[window delegate] respondsToSelector: action])
-        return [window delegate];
-
-    if ([[window windowController] respondsToSelector: action])
-        return [window windowController];
-
-    return nil;
+    return [self _searchForAction: action window: window sender: nil];
 }
 
 - targetForAction: (SEL) action {
@@ -2154,35 +2277,48 @@ static BOOL terminateAfterLastWindowClosedSetting(void) {
 }
 
 - targetForAction: (SEL) action to: target from: sender {
-    if (target == nil) {
-        target = [self _searchForAction: action window: [self keyWindow]];
-        if (target)
-            return target;
+    if (action == NULL)
+        return nil;
 
-        if ([self mainWindow] != [self keyWindow]) {
-            target = [self _searchForAction: action window: [self mainWindow]];
-            if (target)
-                return target;
-        }
-    } else {
-        target = [self _searchForAction: action responder: target];
-        if (target)
-            return target;
+    // QUIRK: an explicit target is returned as it is, whether or not it implements the action: -sendAction:to:from:
+    // then raises for a target that does not implement it. Not documented. Evidence: black-box observation on macOS
+    // 26.7.3 and 10.14.4 (tier 2). Test: tests/appkit-target-for-action.m
+    if (target != nil)
+        return target;
+
+    NSWindow *keyWindow = [self keyWindow];
+    NSWindow *mainWindow = [self mainWindow];
+
+    id match = [self _searchForAction: action window: keyWindow sender: sender];
+    if (match != nil)
+        return match;
+
+    if (mainWindow != keyWindow) {
+        match = [self _searchForAction: action window: mainWindow sender: sender];
+        if (match != nil)
+            return match;
     }
 
-    NSDocumentController *documentController =
-            [NSDocumentController sharedDocumentController];
-    if ([[documentController currentDocument] respondsToSelector: action])
-        return [documentController currentDocument];
+    // QUIRK: the application, then its delegate, then the rest of the application's responder chain. Not documented.
+    // Evidence: black-box observation on macOS 26.7.3 (tier 2). Test: tests/appkit-target-for-action.m
+    match = targetOrSupplemental(self, action, sender);
+    if (match != nil)
+        return match;
 
-    if ([self respondsToSelector: action])
-        return self;
+    match = directTarget([self delegate], action);
+    if (match != nil)
+        return match;
 
-    if ([[self delegate] respondsToSelector: action])
-        return [self delegate];
+    match = [self _searchForAction: action responder: [self nextResponder] sender: sender];
+    if (match != nil)
+        return match;
 
-    if ([documentController respondsToSelector: action])
-        return documentController;
+    // The documents are reached through their windows' controllers above; the document controller's current
+    // document is not asked on its own (black-box observation on macOS 26.7.3 and 10.14.4, x86_64, with a current
+    // document that has no window; test: tests/appkit-target-for-action.m).
+    match = directTarget([NSDocumentController sharedDocumentController], action);
+    if (match != nil)
+        return match;
 
     return nil;
 }
@@ -2193,11 +2329,6 @@ static BOOL terminateAfterLastWindowClosedSetting(void) {
     if (action == NULL && [sender isKindOfClass: [NSMenuItem class]] &&
         [sender _binderForBinding: NSValueBinding] != nil) {
         [sender setState: [sender state] == NSOnState ? NSOffState : NSOnState];
-        return YES;
-    }
-
-    if ([target respondsToSelector: action]) {
-        [target performSelector: action withObject: sender];
         return YES;
     }
 
@@ -2978,8 +3109,15 @@ static NSTimeInterval lastActivationTime;
     // A window of this process has the input focus, which makes the process the front process:
     // CoreGraphics reports that itself from the window system's focus (and tells the other processes;
     // NSWorkspace's frontmostApplication follows it).
-    if ([self activationPolicy] != NSApplicationActivationPolicyProhibited)
+    // The application that resigned while the focus stayed in its windows gets no new report from the window system
+    // (the focus did not arrive again), so it reports the focus here, when the window system's keyboard focus is
+    // in one of its windows (a backend that does not report its keyboard focus is unchanged). A no-op for one that
+    // is the front process.
+    if ([self activationPolicy] != NSApplicationActivationPolicyProhibited) {
+        if (_CGSNativeConnectionKeyboardFocus() != NULL)
+            _CGSNativeFocusReport(YES);
         [self _publishActivation];
+    }
     if (!NS_EXTRA(NSApplication, self)->_isActive) {
         NS_EXTRA(NSApplication, self)->_isActive = YES;
         [[NSNotificationCenter defaultCenter]
@@ -3331,6 +3469,31 @@ BOOL NSApplicationLoad(void) {
 
 - (void) completeStateRestoration {
     [self _completeStateRestoration];
+}
+
+@end
+
+// The application's speech (Edit > Speech: a context menu asks -isSpeaking to choose between "Start
+// Speaking" and "Stop Speaking"). macOS answers all three: -isSpeaking is NO while nothing speaks and
+// -stopSpeaking: does nothing then (black-box observation on macOS 10.14.4 and 26.7.3, tier 2).
+// Darling has no speech synthesizer (NSSpeechSynthesizer is a stub), so nothing is ever spoken: a request to
+// speak is logged once and dropped.
+// Test: tests/appkit-application-speech.m
+@implementation NSApplication (NSSpeech)
+
+- (BOOL) isSpeaking {
+    return NO;
+}
+
+- (void) speakString: (NSString *) string {
+    static BOOL logged = NO;
+    if (!logged) {
+        logged = YES;
+        NSLog(@"-[NSApplication speakString:]: no speech synthesizer in Darling, the text is not spoken");
+    }
+}
+
+- (void) stopSpeaking: (id) sender {
 }
 
 @end

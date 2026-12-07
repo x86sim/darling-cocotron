@@ -74,6 +74,9 @@ APPKIT_EXPORT NSString *const NSOutlineViewShowHideButtonKey;
         CGFloat _editingCellPadding;
         id _dropItem;                       // the drop being validated, as setDropItem:dropChildIndex: may change it
         NSInteger _dropChildIndex;
+        NSMutableArray *_retainedItems;     // the items the data source returned, kept alive while stronglyReferencesItems
+        BOOL _doesNotRetainItems;           // stronglyReferencesItems is NO (the default is YES, so the flag is inverted)
+        BOOL _reloadForgetsUnseenItems;     // a reload is pending: its load keeps no expansion state of items it does not see
     NS_EXTRA_IVARS_END(NSOutlineView)
 }
 
@@ -92,6 +95,7 @@ APPKIT_EXPORT NSString *const NSOutlineViewShowHideButtonKey;
 @property(nonatomic) BOOL autoresizesOutlineColumn;
 @property(nonatomic) BOOL indentationMarkerFollowsCell;
 @property(nonatomic) BOOL autosaveExpandedItems;
+@property(nonatomic) BOOL stronglyReferencesItems API_AVAILABLE(macos(10.12));
 
 
 
@@ -168,6 +172,9 @@ enum { NSOutlineViewDropOnItemIndex = -1 };
         willDisplayCell: (id) cell
          forTableColumn: (nullable NSTableColumn *) tableColumn
                    item: (id) item;
+- (nullable NSCell *) outlineView: (NSOutlineView *) outlineView
+        dataCellForTableColumn: (nullable NSTableColumn *) tableColumn
+                          item: (id) item;
 - (void) outlineView: (NSOutlineView *) outlineView
         willDisplayOutlineCell: (id) cell
                 forTableColumn: (nullable NSTableColumn *) tableColumn

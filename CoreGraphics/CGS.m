@@ -18,14 +18,19 @@
 */
 #include <CoreGraphics/CoreGraphicsPrivate.h>
 #import <Foundation/Foundation.h>
+#ifdef __BLOCKS__
 #include <dispatch/dispatch.h>
+#endif
+#if defined(__clang__) /* the ppc slice has the atomic operations from its compat header */
 #include <stdatomic.h>
+#endif
 #import <CoreGraphics/CGSConnection.h>
 #import <CoreGraphics/CGSKeyboardLayout.h>
 #import <CoreGraphics/CGSWindow.h>
 #import <CoreGraphics/CGWindowPrivate.h>
 #import <CoreGraphics/CGSSurface.h>
 #import <CoreGraphics/CGSNativeConnection.h>
+#include "CGSMainThread.h"
 #include <pthread.h>
 #include <stdio.h>
 #include <CoreFoundation/CFNotificationCenter.h>
@@ -39,7 +44,7 @@ static NSMutableDictionary<NSNumber*, CGSConnection*>* g_connections = nil;
 static Boolean g_denyConnections = FALSE;
 
 
-static _Atomic CGSConnectionID g_nextConnectionID = 1;
+static atomic_uint g_nextConnectionID = 1;
 static Class g_backendClass = nil;
 
 __attribute__((visibility("hidden"))) CFMutableArrayRef g_cgsNotifyProc;
@@ -69,6 +74,18 @@ CGError CGSSetDenyWindowServerConnections(Boolean deny)
 	return kCGSErrorSuccess;
 }
 
+// Sets the window server's debugging options (SPI without a public header). Darling's window server has no
+// debugging options, so the call changes nothing, whatever it is passed, and succeeds. macOS 10.14.4 and
+// 26.7.3 answer kCGErrorInvalidConnection to an ordinary application (black-box observation with option
+// value 0, from the GUI session); Darling grants what macOS reserves to privileged clients rather than
+// refusing it, as it does for its other restrictions.
+// Test: tests/coregraphics-cgs-set-debug-options.c
+CGError CGSSetDebugOptions(uint32_t options)
+{
+	(void)options;
+	return kCGSErrorSuccess;
+}
+
 Boolean _CGSWindowServerConnectionsDenied(void)
 {
 	return g_denyConnections;
@@ -88,13 +105,23 @@ void CGSShutdownServerConnections(void)
 	_CGSResetMainConnection();
 }
 
+static void createConnections(void)
+{
+	g_connections = [[NSMutableDictionary alloc] initWithCapacity: 1];
+}
+
 __attribute__((constructor))
 void CGSInitialize(void)
 {
-	static dispatch_once_t once;
-	dispatch_once(&once, ^{
-		g_connections = [[NSMutableDictionary alloc] initWithCapacity: 1];
-	});
+	static pthread_once_t once = PTHREAD_ONCE_INIT;
+	pthread_once(&once, createConnections);
+}
+
+static NSInteger compareBackendPriority(id b1, id b2, void* context)
+{
+	NSNumber *p1 = [b1 objectForInfoDictionaryKey: @"NSPriority"];
+	NSNumber *p2 = [b2 objectForInfoDictionaryKey: @"NSPriority"];
+	return [p2 compare: p1];
 }
 
 static void _CGSLoadBackend(void)
@@ -110,11 +137,7 @@ static void _CGSLoadBackend(void)
 	}
 
 	// Sort them according to the NSPriority key in their Info.plist files.
-	[backends sortUsingComparator: ^(NSBundle *b1, NSBundle *b2) {
-		NSNumber *p1 = [b1 objectForInfoDictionaryKey: @"NSPriority"];
-		NSNumber *p2 = [b2 objectForInfoDictionaryKey: @"NSPriority"];
-		return [p2 compare: p1];
-	}];
+	[backends sortUsingFunction: compareBackendPriority context: NULL];
 
 	// Try to instantiate them in that order.
 	for (NSBundle *backendBundle in backends)
@@ -131,10 +154,8 @@ static void _CGSLoadBackend(void)
 
 static void _CGSLoadBackendOnce(void)
 {
-	static dispatch_once_t once;
-	dispatch_once(&once, ^{
-		_CGSLoadBackend();
-	});
+	static pthread_once_t once = PTHREAD_ONCE_INIT;
+	pthread_once(&once, _CGSLoadBackend);
 }
 
 static void registerProcessConnection(void);
@@ -151,7 +172,7 @@ CGError CGSNewConnection(CGSDictionaryObj attribs, CGSConnectionID* connId)
 	if (!g_backendClass)
 		return kCGErrorCannotComplete;
 	
-	CGSConnectionID newConnID = g_nextConnectionID++;
+	CGSConnectionID newConnID = atomic_fetch_add(&g_nextConnectionID, 1);
 	CGSConnection* conn = [[g_backendClass alloc] initWithConnectionID: newConnID];
 
 	if (conn != nil)
@@ -205,20 +226,23 @@ static BOOL registryName(pid_t pid, char* name, size_t size)
 	return snprintf(name, size, kCGSProcessConnectionNotificationPrefix "%d", (int) pid) < (int) size;
 }
 
+static void registerProcessConnectionOnce(void)
+{
+	char name[64];
+	int token;
+	uint64_t start = processStartTime(getpid());
+
+	if (!registryName(getpid(), name, sizeof(name)) ||
+		notify_register_check(name, &token) != NOTIFY_STATUS_OK)
+		return;
+	notify_set_state(token, start != 0 ? start : 1);
+	// The token stays registered; the entry is replaced by the next process with this pid.
+}
+
 static void registerProcessConnection(void)
 {
-	static dispatch_once_t once;
-	dispatch_once(&once, ^{
-		char name[64];
-		int token;
-		uint64_t start = processStartTime(getpid());
-
-		if (!registryName(getpid(), name, sizeof(name)) ||
-			notify_register_check(name, &token) != NOTIFY_STATUS_OK)
-			return;
-		notify_set_state(token, start != 0 ? start : 1);
-		// The token stays registered; the entry is replaced by the next process with this pid.
-	});
+	static pthread_once_t once = PTHREAD_ONCE_INIT;
+	pthread_once(&once, registerProcessConnectionOnce);
 }
 
 Boolean _CGSProcessHasConnection(pid_t pid)
@@ -294,18 +318,23 @@ CGError _CGSSendProcessCommand(pid_t pid, uint32_t command)
 
 // The state of the process' libnotify name is its start time while its application is hidden, else
 // 0, so a later process with the same pid does not inherit it. The process is the only writer.
+static int g_hiddenToken = -1;
+
+static void registerHiddenToken(void)
+{
+	char name[64];
+
+	snprintf(name, sizeof(name), kCGSProcessHiddenNotificationPrefix "%d", (int) getpid());
+	if (notify_register_check(name, &g_hiddenToken) != NOTIFY_STATUS_OK)
+		g_hiddenToken = -1;
+}
+
 void _CGSSetProcessHidden(Boolean hidden)
 {
-	static dispatch_once_t once;
-	static int token = -1;
+	static pthread_once_t once = PTHREAD_ONCE_INIT;
 
-	dispatch_once(&once, ^{
-		char name[64];
-
-		snprintf(name, sizeof(name), kCGSProcessHiddenNotificationPrefix "%d", (int) getpid());
-		if (notify_register_check(name, &token) != NOTIFY_STATUS_OK)
-			token = -1;
-	});
+	pthread_once(&once, registerHiddenToken);
+	int token = g_hiddenToken;
 	if (token < 0)
 		return;
 	uint64_t start = processStartTime(getpid());
@@ -342,22 +371,26 @@ Boolean _CGSProcessIsHidden(pid_t pid)
 #define kCGSProcessPolicyNotificationPrefix "org.darlinghq.process-policy."
 
 static int g_ownActivationPolicy = -1;
+static int g_policyToken = -1;
+
+static void registerPolicyToken(void)
+{
+	char name[64];
+
+	snprintf(name, sizeof(name), kCGSProcessPolicyNotificationPrefix "%d", (int) getpid());
+	if (notify_register_check(name, &g_policyToken) != NOTIFY_STATUS_OK)
+		g_policyToken = -1;
+}
 
 void _CGSSetProcessActivationPolicy(int policy)
 {
-	static dispatch_once_t once;
-	static int token = -1;
+	static pthread_once_t once = PTHREAD_ONCE_INIT;
 
 	if (policy < 0 || policy > 2)
 		return;
 	g_ownActivationPolicy = policy;
-	dispatch_once(&once, ^{
-		char name[64];
-
-		snprintf(name, sizeof(name), kCGSProcessPolicyNotificationPrefix "%d", (int) getpid());
-		if (notify_register_check(name, &token) != NOTIFY_STATUS_OK)
-			token = -1;
-	});
+	pthread_once(&once, registerPolicyToken);
+	int token = g_policyToken;
 	if (token < 0)
 		return;
 	uint64_t start = processStartTime(getpid());
@@ -393,15 +426,19 @@ CGError _CGSGetProcessActivationPolicy(pid_t pid, int* policy)
 
 // The process that was activated last, for a display server that cannot be asked: the state of a
 // libnotify name, which is shared by all processes.
+static int g_frontProcessToken = -1;
+
+static void registerFrontProcessToken(void)
+{
+	if (notify_register_check(kCGSFrontProcessNotificationName, &g_frontProcessToken) != NOTIFY_STATUS_OK)
+		g_frontProcessToken = -1;
+}
+
 static int frontProcessToken(void)
 {
-	static dispatch_once_t once;
-	static int token = -1;
-	dispatch_once(&once, ^{
-		if (notify_register_check(kCGSFrontProcessNotificationName, &token) != NOTIFY_STATUS_OK)
-			token = -1;
-	});
-	return token;
+	static pthread_once_t once = PTHREAD_ONCE_INIT;
+	pthread_once(&once, registerFrontProcessToken);
+	return g_frontProcessToken;
 }
 
 // Per-process flags (the input focus, the menu bar ownership) are kept by the process itself, under
@@ -577,15 +614,19 @@ void _CGSNativeFocusReport(BOOL ours)
 
 // The process that owns the menu bar: a libnotify name holds its pid, and the process has marked
 // itself (the start time again protects against a reused pid).
+static int g_menuBarOwnerToken = -1;
+
+static void registerMenuBarOwnerToken(void)
+{
+	if (notify_register_check(kCGSMenuBarOwnerNotificationName, &g_menuBarOwnerToken) != NOTIFY_STATUS_OK)
+		g_menuBarOwnerToken = -1;
+}
+
 static int menuBarOwnerToken(void)
 {
-	static dispatch_once_t once;
-	static int token = -1;
-	dispatch_once(&once, ^{
-		if (notify_register_check(kCGSMenuBarOwnerNotificationName, &token) != NOTIFY_STATUS_OK)
-			token = -1;
-	});
-	return token;
+	static pthread_once_t once = PTHREAD_ONCE_INIT;
+	pthread_once(&once, registerMenuBarOwnerToken);
+	return g_menuBarOwnerToken;
 }
 
 CGError _CGSSetMenuBarOwnerProcess(pid_t pid)
@@ -698,6 +739,11 @@ static void runFrontObservers(void)
 	}
 }
 
+static void runFrontObserversWithContext(void* context)
+{
+	runFrontObservers();
+}
+
 static void syncFrontObservers(void)
 {
 	pthread_mutex_lock(&g_frontObserverLock);
@@ -709,9 +755,7 @@ static void syncFrontObservers(void)
 	if (pthread_main_np())
 		runFrontObservers();
 	else
-		dispatch_async(dispatch_get_main_queue(), ^{
-			runFrontObservers();
-		});
+		_CGSPerformOnMainThread(runFrontObserversWithContext, NULL);
 }
 
 void _CGSAddFrontProcessObserver(CGSFrontProcessObserver proc, void* info)
@@ -737,10 +781,8 @@ void _CGSAddFrontProcessObserver(CGSFrontProcessObserver proc, void* info)
 		pthread_mutex_lock(&g_frontObserverLock);
 		g_lastFront = now;
 		pthread_mutex_unlock(&g_frontObserverLock);
-		notify_register_dispatch(kCGSFrontProcessNotificationName, &g_frontWatchToken, dispatch_get_main_queue(),
-								 ^(int ignored) {
-									 runFrontObservers();
-								 });
+		_CGSWatchNotificationOnMainThread(kCGSFrontProcessNotificationName, &g_frontWatchToken,
+			runFrontObserversWithContext, NULL);
 	}
 	// A process that is the front process when it starts to watch has become it just now.
 	if (now == getpid())
@@ -849,6 +891,119 @@ BOOL _CGSNativeConnectionGlobalMenuAvailable(void)
 void _CGSNativeConnectionSetGlobalMenuAvailable(BOOL available)
 {
 	[nativeConnection() setGlobalMenuAvailable: available];
+}
+
+// The DarlingMenuBarStyle preference: the application's domain, then the domain of the framework.
+static NSString* menuBarStylePreference(void)
+{
+	CFStringRef key = CFSTR("DarlingMenuBarStyle");
+	CFPropertyListRef value = CFPreferencesCopyAppValue(key, kCFPreferencesCurrentApplication);
+
+	if (value == NULL || CFGetTypeID(value) != CFStringGetTypeID())
+	{
+		if (value != NULL)
+			CFRelease(value);
+		value = CFPreferencesCopyAppValue(key, CFSTR("org.darlinghq.AppKit"));
+	}
+	if (value != NULL && CFGetTypeID(value) != CFStringGetTypeID())
+	{
+		CFRelease(value);
+		value = NULL;
+	}
+	return [(NSString*) value autorelease];
+}
+
+CGSMenuBarStyle _CGSMenuBarStyle(void)
+{
+	NSString* style = [menuBarStylePreference() lowercaseString];
+
+	if (style == nil)
+	{
+		CFStringRef key = CFSTR("DarlingInWindowMenuBar");
+		Boolean valid = false;
+		Boolean flag = CFPreferencesGetAppBooleanValue(key, kCFPreferencesCurrentApplication, &valid);
+
+		if (!valid)
+			flag = CFPreferencesGetAppBooleanValue(key, CFSTR("org.darlinghq.AppKit"), &valid);
+		return valid && flag ? kCGSMenuBarStyleWindow : kCGSMenuBarStyleAuto;
+	}
+	if ([style isEqualToString: @"window"])
+		return kCGSMenuBarStyleWindow;
+	if ([style isEqualToString: @"screen"])
+		return kCGSMenuBarStyleScreen;
+	return kCGSMenuBarStyleAuto;
+}
+
+BOOL _CGSMenuBarUsesWindows(void)
+{
+	switch (_CGSMenuBarStyle())
+	{
+		case kCGSMenuBarStyleWindow:
+			return YES;
+		case kCGSMenuBarStyleScreen:
+			// With no window system the menu counts as outside the windows
+			if (_CGSNativeConnectionKind() == CGSNativeConnectionKindNone)
+				return NO;
+			return !(_CGSNativeConnectionPlacesMenuBar() || _CGSNativeConnectionGlobalMenuAvailable());
+		default:
+			return !_CGSNativeConnectionGlobalMenuAvailable();
+	}
+}
+
+static NSMutableSet* g_menuBarWindowOwners;
+
+void _CGSMenuBarWindowSetShown(const void* owner, BOOL shown)
+{
+	@synchronized([CGSConnection class])
+	{
+		if (!g_menuBarWindowOwners)
+			g_menuBarWindowOwners = [[NSMutableSet alloc] init];
+
+		NSValue* key = [NSValue valueWithPointer: owner];
+
+		if (shown)
+			[g_menuBarWindowOwners addObject: key];
+		else
+			[g_menuBarWindowOwners removeObject: key];
+	}
+}
+
+BOOL _CGSMenuBarWindowShownByOthers(const void* owner)
+{
+	@synchronized([CGSConnection class])
+	{
+		NSUInteger count = [g_menuBarWindowOwners count];
+
+		return count > 1 || (count == 1 && ![g_menuBarWindowOwners containsObject: [NSValue valueWithPointer: owner]]);
+	}
+}
+
+static NSMutableSet* g_menuStripOwners;
+
+void _CGSMenuStripSetCarried(const void* owner, BOOL carried)
+{
+	@synchronized([CGSConnection class])
+	{
+		if (!g_menuStripOwners)
+			g_menuStripOwners = [[NSMutableSet alloc] init];
+
+		NSValue* key = [NSValue valueWithPointer: owner];
+
+		if (carried)
+			[g_menuStripOwners addObject: key];
+		else
+			[g_menuStripOwners removeObject: key];
+	}
+}
+
+BOOL _CGSMenuStripCarriedByOthers(const void* owner)
+{
+	@synchronized([CGSConnection class])
+	{
+		NSUInteger count = [g_menuStripOwners count];
+
+		return count > 1 || (count == 1 && ![g_menuStripOwners containsObject: [NSValue valueWithPointer: owner]]);
+	}
 }
 
 void _CGSNativeConnectionPointerWindowsChanged(void)
@@ -1091,7 +1246,8 @@ CGError _CGSCreateDisplayOverlayWindow(CGSConnectionID connId, CGRect bounds,
 	[[NSNotificationCenter defaultCenter]
 		postNotificationName: (NSString*) _kCGSDisplayOverlayWindowCreated
 		object: nil
-		userInfo: @{ @"NativeWindow": @((uintptr_t) native) }];
+		userInfo: [NSDictionary dictionaryWithObject: [NSNumber numberWithUnsignedLong: (uintptr_t) native]
+			forKey: @"NativeWindow"]];
 	return kCGSErrorSuccess;
 }
 
@@ -1294,7 +1450,7 @@ CGError CGSSetWindowTransformAtPlacement(CGSConnectionID cid, CGSWindowID wid, i
 	{
 		if (!g_windowTransforms)
 			g_windowTransforms = [NSMutableDictionary new];
-		g_windowTransforms[@(wid)] = value;
+		[g_windowTransforms setObject: value forKey: [NSNumber numberWithUnsignedInt: wid]];
 	}
 	return kCGSErrorSuccess;
 }
@@ -1309,7 +1465,7 @@ CGError CGSGetWindowTransformAtPlacement(CGSConnectionID cid, CGSWindowID wid, i
 	CGAffineTransform transform = CGAffineTransformIdentity;
 	@synchronized([CGWindow class])
 	{
-		NSValue* value = g_windowTransforms[@(wid)];
+		NSValue* value = [g_windowTransforms objectForKey: [NSNumber numberWithUnsignedInt: wid]];
 		if (value)
 			[value getValue: &transform];
 	}
@@ -1520,17 +1676,20 @@ static void simplyFree(CFAllocatorRef allocator, const void* mem)
 	free((void*) mem);
 }
 
+static void createNotifyProcs(void)
+{
+	CFArrayCallBacks cb = {
+		.release = simplyFree,
+		.version = 0,
+	};
+	g_cgsNotifyProc = CFArrayCreateMutable(NULL, 0, &cb);
+}
+
 CGError CGSRegisterNotifyProc(CGSNotifyProcPtr proc, CGSNotificationType notificationType, void* private)
 {
-	static dispatch_once_t once;
+	static pthread_once_t once = PTHREAD_ONCE_INIT;
 
-	dispatch_once(&once, ^{
-		CFArrayCallBacks cb = {
-			.release = simplyFree,
-			.version = 0,
-		};
-		g_cgsNotifyProc = CFArrayCreateMutable(NULL, 0, &cb);
-	});
+	pthread_once(&once, createNotifyProcs);
 
 	NotifyProcEntry* e = (NotifyProcEntry*) malloc(sizeof(NotifyProcEntry));
 	e->proc = proc;
@@ -1630,11 +1789,11 @@ CFDictionaryRef _CGSCopyCurrentKeyboardLayoutInfo(void)
 	}
 
 	CFDataRef data = CFDataCreate(NULL, (const UInt8*) layout.layout, layout.layoutLength);
-	NSDictionary* info = @{
-		@"data": (id) data,
-		@"name": layout.name ?: @"?",
-		@"fullName": layout.fullName ?: @"?",
-	};
+	NSDictionary* info = [NSDictionary dictionaryWithObjectsAndKeys:
+		(id) data, @"data",
+		layout.name ? layout.name : @"?", @"name",
+		layout.fullName ? layout.fullName : @"?", @"fullName",
+		nil];
 	CFRelease(data);
 	[layout release];
 	return (CFDictionaryRef) [info retain];

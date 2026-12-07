@@ -22,6 +22,8 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 #import <Onyx2D/O2ColorICC.h>
 #import <CoreGraphics/CoreGraphicsPrivate.h>
 #import <Onyx2D/O2DataProvider.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 const CFStringRef kCGColorSpaceDisplayP3 = CFSTR("kCGColorSpaceDisplayP3");
 const CFStringRef kCGColorSpaceExtendedDisplayP3 =
@@ -110,6 +112,19 @@ CGColorSpaceRef CGColorSpaceCreatePattern(CGColorSpaceRef baseSpace) {
 
 CGColorSpaceRef CGColorSpaceCreateIndexed(CGColorSpaceRef baseSpace, size_t lastIndex, const unsigned char *colorTable) {
     return (CGColorSpaceRef)O2ColorSpaceCreateIndexed((O2ColorSpaceRef)baseSpace, lastIndex, colorTable);
+}
+
+CGColorSpaceRef CGColorSpaceCreateCalibratedGray(const CGFloat whitePoint[3], const CGFloat blackPoint[3], CGFloat gamma) {
+    return (CGColorSpaceRef)O2ColorSpaceCreateCalibratedGray(whitePoint, blackPoint, gamma);
+}
+
+CGColorSpaceRef CGColorSpaceCreateCalibratedRGB(const CGFloat whitePoint[3], const CGFloat blackPoint[3], const CGFloat gamma[3],
+                                                const CGFloat matrix[9]) {
+    return (CGColorSpaceRef)O2ColorSpaceCreateCalibratedRGB(whitePoint, blackPoint, gamma, matrix);
+}
+
+CGColorSpaceRef CGColorSpaceCreateLab(const CGFloat whitePoint[3], const CGFloat blackPoint[3], const CGFloat range[4]) {
+    return (CGColorSpaceRef)O2ColorSpaceCreateLab(whitePoint, blackPoint, range);
 }
 
 CGColorSpaceRef CGColorSpaceGetBaseColorSpace(CGColorSpaceRef self) {
@@ -223,21 +238,51 @@ CGColorSpaceRef CGColorSpaceCreateWithICCData(CFTypeRef data) {
     return NULL;
 }
 
+// Whether the provider's data has the header of an ICC profile (ICC.1: the profile size in the first four bytes and
+// the 'acsp' signature at offset 36), whatever its data colour space.
+static bool hasICCProfileHeader(CGDataProviderRef provider) {
+    CFDataRef data = CGDataProviderCopyData(provider);
+    if (data == NULL)
+        return false;
+    const UInt8 *p = CFDataGetBytePtr(data);
+    CFIndex length = CFDataGetLength(data);
+    bool header = length >= 128 &&
+                  (CFIndex) (((uint32_t) p[0] << 24) | ((uint32_t) p[1] << 16) | ((uint32_t) p[2] << 8) | p[3]) == length &&
+                  memcmp(p + 36, "acsp", 4) == 0;
+    CFRelease(data);
+    return header;
+}
+
+// QUIRK: the documentation says the profile gives the colour space and the alternate space is used when the profile
+// cannot be used. Black-box observation on macOS 26.7.3 and 10.14.4 (tier 2): a profile whose data colour space does
+// not have nComponents components, and data that is no ICC profile, give the alternate space when it has
+// nComponents components, and NULL otherwise (no alternate, or one of another component count).
+// A valid profile of a data colour space Onyx2D does not model (not gray, RGB or CMYK) gives a space on macOS; here
+// it gives the alternate, or the device space of nComponents components rather than NULL. The range is not used.
+// Test: tests/coregraphics-colorspace-icc-based.c
 CGColorSpaceRef CGColorSpaceCreateICCBased(size_t nComponents, const CGFloat *range,
                                            CGDataProviderRef profile,
                                            CGColorSpaceRef alternate)
 {
-    // ICC profiles are not interpreted, so the profile is treated as an
-    // unsupported one: the alternate space is used, or the device space with
-    // the same number of components when there is no usable alternate.
     if (profile == NULL)
         return NULL;
     if (nComponents != 1 && nComponents != 3 && nComponents != 4)
         return NULL;
 
+    CGColorSpaceRef space = CGColorSpaceCreateWithICCData(profile);
+    bool modelled = space != NULL;
+    if (space != NULL) {
+        if (CGColorSpaceGetNumberOfComponents(space) == nComponents)
+            return space;
+        CGColorSpaceRelease(space);
+    }
+
     if (alternate != NULL &&
         CGColorSpaceGetNumberOfComponents(alternate) == nComponents)
         return CGColorSpaceRetain(alternate);
+
+    if (modelled || !hasICCProfileHeader(profile))
+        return NULL;
 
     switch (nComponents) {
     case 1:
@@ -343,6 +388,59 @@ bool CGColorSpaceSupportsOutput(CGColorSpaceRef space) {
         return false;
     CGColorSpaceModel model = CGColorSpaceGetModel(space);
     return model != kCGColorSpaceModelIndexed && model != kCGColorSpaceModelPattern;
+}
+
+// QUIRK: values observed black-box on macOS 26.1 (probe p16); see CoreGraphicsPrivate.h.
+// Evidence tier: black-box observation of the integer result, one query per space.
+// Test: tests/coregraphics-colorspace-get-type.c
+int32_t CGColorSpaceGetType(CGColorSpaceRef space) {
+    enum {
+        typeDeviceGray = 0,
+        typeDeviceRGB = 1,
+        typeDeviceCMYK = 2,
+        typeCalibratedGray = 3,
+        typeCalibratedRGB = 4,
+        typeLab = 5,
+        typeProfile = 6,
+        typeIndexed = 7,
+        typePattern = 9,
+    };
+    // QUIRK: a NULL space gives -1. Black-box observation on macOS 26.7.3 and 10.14.4 (tier 2).
+    // Test: tests/coregraphics-colorspace-get-type.c
+    if (space == NULL)
+        return -1;
+
+    CGColorSpaceModel model = CGColorSpaceGetModel(space);
+    switch (model) {
+    case kCGColorSpaceModelLab:
+        return typeLab;
+    case kCGColorSpaceModelIndexed:
+        return typeIndexed;
+    case kCGColorSpaceModelPattern:
+        return typePattern;
+    case kCGColorSpaceModelMonochrome:
+    case kCGColorSpaceModelRGB:
+    case kCGColorSpaceModelCMYK: {
+        if (O2ColorSpaceIsCalibrated((O2ColorSpaceRef) space))
+            return model == kCGColorSpaceModelMonochrome ? typeCalibratedGray : typeCalibratedRGB;
+        // A named space or one made from an ICC profile; a device space has neither. A space without
+        // a name has ICC data only when it was made from it, so named spaces skip the profile copy.
+        if (CGColorSpaceGetName(space) != NULL)
+            return typeProfile;
+        CFDataRef profile = CGColorSpaceCopyICCData(space);
+        if (profile != NULL) {
+            CFRelease(profile);
+            return typeProfile;
+        }
+        return model == kCGColorSpaceModelMonochrome ? typeDeviceGray
+               : model == kCGColorSpaceModelRGB      ? typeDeviceRGB
+                                                     : typeDeviceCMYK;
+    }
+    default:
+        fprintf(stderr, "CoreGraphics: CGColorSpaceGetType of a colour space of model %d is not implemented\n",
+                (int) model);
+        abort();
+    }
 }
 
 bool CGColorSpaceEqualToColorSpace(CGColorSpaceRef space1, CGColorSpaceRef space2) {

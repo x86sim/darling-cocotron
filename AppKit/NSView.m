@@ -45,6 +45,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 #import <AppKit/NSScreen.h>
 #import <AppKit/NSBitmapImageRep.h>
 #import <AppKit/NSViewBackingLayer.h>
+#import <AppKit/NSLinkedOnOrAfter.h>
 #import <AppKit/NSWindow-Private.h>
 #import <AppKit/NSDocument.h>
 #import <AppKit/NSWindowController.h>
@@ -228,11 +229,30 @@ static void postViewMovedInWindow(NSView *view) {
 
 @implementation NSView
 
+// QUIRK: a new view needs its constraints updated and needs layout, so the first layout pass over it calls
+// -updateConstraints once and -layout once, with no invalidation by the caller. Apps add their constraints
+// in -updateConstraints and rely on that first call. Not documented. Evidence: black-box observation on
+// macOS 26.1 and 26.7.3 and Mac OS X 10.14.4 (tier 2): a view made with -initWithFrame: or decoded from a keyed
+// archive reports needsUpdateConstraints and needsLayout YES right after creation, in a parent that is not in a
+// window and in a window, and the first layout pass calls each override once and clears both flags; later
+// passes call neither.
+// Test: tests/appkit-view-first-layout-pass.m (first pass counts; passes unchanged on those macOS versions)
+static void markNewViewNeedsLayout(NSView *self) {
+    NS_EXTRA(NSView, self)->_needsUpdateConstraints = YES;
+    NS_EXTRA(NSView, self)->_needsLayout = YES;
+}
+
 // A view that has an identifier and invalidated its restorable state is asked to encode it
 // when the window's state is saved.
 - (void) invalidateRestorableState {
     NS_EXTRA(NSView, self)->_restorableStateInvalidated = YES;
     [super invalidateRestorableState];
+}
+
+// The solver gave a subview of this view a new frame: this view's -layout runs after the solve, for the
+// -layout of a host that sets that subview's frame itself to answer after it.
+- (void) _solverMovedSubview {
+    NS_EXTRA(NSView, self)->_needsLayout = YES;
 }
 
 - (BOOL) _hasInvalidatedRestorableState {
@@ -266,6 +286,9 @@ NS_EXTRA_SYNTHESIZE_RETAIN(NSView, appearance, _appearance, NSAppearance *, appe
     NS_EXTRA(NSView, self)->_wantsBestResolutionOpenGLSurfaceSet = YES;
 }
 
+static void configureLayerMask(NSView *self);
+static inline void configureLayerGeometry(NSView *self);
+
 static BOOL NSViewLayersEnabled = YES;
 static BOOL NSShowAllViews = NO;
 
@@ -289,6 +312,14 @@ static BOOL NSShowAllViews = NO;
 
 + (NSMenu *) defaultMenu {
     return nil;
+}
+
+// QUIRK: a class method +clipsToBounds exists besides the instance property and answers NO.
+// Not documented. Evidence: black-box observation (tier 2) on macOS 26.7.3: class_getClassMethod()
+// finds it (type encoding c16@0:8, the encoding of the instance method) and it answers NO. The class
+// method does not exist on macOS 10.14.4. Test: appkit-view-menuitem-private-class-methods.m
++ (BOOL) clipsToBounds {
+    return NO;
 }
 
 + (NSFocusRingType) defaultFocusRingType {
@@ -477,6 +508,7 @@ typedef struct __VFlags {
     NS_EXTRA(NSView, self)->_translatesAutoresizingMaskIntoConstraints = YES;
     NS_EXTRA(NSView, self)->_allowedTouchTypes = NSTouchTypeMaskDirect;
     [self _setDefaultLayoutPriorities];
+    markNewViewNeedsLayout(self);
 
     if ([coder allowsKeyedCoding]) {
         NSKeyedUnarchiver *keyed = (NSKeyedUnarchiver *) coder;
@@ -570,8 +602,21 @@ typedef struct __VFlags {
         NS_EXTRA(NSView, self)->_invalidRectCount = 0;
         NS_EXTRA(NSView, self)->_invalidRects = NULL;
         NS_EXTRA(NSView, self)->_trackingAreas = [[NSMutableArray alloc] init];
+        BOOL hadLayer = (_layer != nil);
         [self setWantsLayer:
                         [keyed decodeBoolForKey: @"NSViewIsLayerTreeHost"]];
+        if (_layer == nil && [_superview layer] != nil) {
+            [self _createLayersInTreeIfNeeded];
+            [_superview _synchronizeSublayerOrder];
+        } else if (hadLayer && _layer != nil) {
+            configureLayerGeometry(self);
+            configureLayerMask(self);
+            [self _updateLayerVisibility];
+            [_subviews makeObjectsPerformSelector: @selector(_createLayersInTreeIfNeeded)];
+            [self _synchronizeSublayerOrder];
+        } else if (_layer != nil) {
+            [self _synchronizeSublayerOrder];
+        }
 
         NS_EXTRA(NSView, self)->_layerContentsRedrawPolicy =
                 [keyed decodeIntegerForKey: @"NSViewLayerContentsRedrawPolicy"];
@@ -733,6 +778,7 @@ typedef struct __VFlags {
     NS_EXTRA(NSView, self)->_alphaValue = 1.0;
     NS_EXTRA(NSView, self)->_allowedTouchTypes = NSTouchTypeMaskDirect;
     [self _setDefaultLayoutPriorities];
+    markNewViewNeedsLayout(self);
 
     return self;
 }
@@ -874,18 +920,36 @@ static CGAffineTransform concatViewTransform(CGAffineTransform result,
     }
 }
 
-// Places the layer in its superlayer. Layer coordinates have their y axis
-// pointing up, so in the layer of a flipped superview the layer is mirrored
-// within the superview's bounds: it hangs from its top-left corner (anchor
-// point 0, 1), which goes to where the view's frame origin is on screen.
-// QUIRK: macOS 10.14 places sublayers in a flipped superview like this, and
-// the sublayers keep their positions when their own view is flipped. macOS 26
+// Which layer geometry the layers of the views have: the layout of the old AppKit, where it never sets geometryFlipped and
+// mirrors the position of a layer by hand in a flipped superview, or the layout of today's one, where every layer has the frame
+// of its view and geometryFlipped marks a view whose flipping differs from its superview's. The program's linked SDK decides.
+// QUIRK: macOS chooses the layout by the SDK the program was linked against, which the public API does not document. Evidence:
+// black-box observation of the layer of a flipped and of a plain view in layer-backed trees of several shapes (tier 2): on
+// macOS 10.14.4 (x86_64 and i386) a program linked against SDK 10.7 or earlier gets the old layout, one linked against SDK 10.8
+// to 26.0 the new layout; on macOS 26.7.3 programs linked against SDK 10.6 to 26.0 all get the new one. The old layout is
+// followed for the SDKs where Mojave has it, as the older system is the wider one. A program that records no SDK version counts
+// as old.
+// Tests: appkit-layer-flipped-geometry-sdk (both layouts, selected by the SDK it is linked against),
+// appkit-layer-flipped-superview and appkit-layer-flipped-view-own-layer (the old layout).
+static BOOL layersUseGeometryFlipped(void) {
+    static BOOL decided, value;
+
+    if (!decided) {
+        value = NSProgramLinkedOnOrAfterSDK(NS_SDK_VERSION_MACOSX_10_8);
+        decided = YES;
+    }
+    return value;
+}
+
+// Places the layer in its superlayer. In the old layout the layer has its y axis pointing up, so in the layer of a
+// flipped superview the layer is mirrored within the superview's bounds: it hangs from its top-left corner (anchor point 0, 1),
+// which goes to where the view's frame origin is on screen.
+// QUIRK: the old layout places sublayers in a flipped superview like this, and
+// the sublayers keep their positions when their own view is flipped. The new one
 // instead keeps every layer frame equal to the view frame and sets
 // geometryFlipped on the layer of a view whose flipping differs from its
-// superview's. Both put the subviews in the same places on screen; the older
-// behaviour is followed, as convertPointToLayer: does. Evidence: black-box
-// observation on macOS 10.14.4 and 26.7.3 (tier 2), a flipped layer-backed
-// view with plain and flipped subviews. Where the flipped superview's bounds
+// superview's (see layersUseGeometryFlipped, which picks one of the two and
+// has the evidence). Both put the subviews in the same places on screen. Where the flipped superview's bounds
 // origin is not zero, the mirroring here also takes that origin in, as the
 // superview's layer has the same bounds as the view.
 // Test: tests/appkit-layer-flipped-superview.m
@@ -896,7 +960,17 @@ static void configureLayerPosition(NSView *self) {
     if (layer == nil)
         return;
 
-    if ([layer superlayer] == nil) {
+    if (layersUseGeometryFlipped()) {
+        // The layer is where the view's frame is, in the coordinates of the superview's layer, which have the flipping of
+        // the superview, and the layer is flipped back when the view's own coordinates differ from those. The root of a layer
+        // tree that has a native window of its own is placed by that window, which is at the view's place.
+        BOOL root = NS_EXTRA(NSView, self)->_layerContext != nil;
+        BOOL superFlipped = !root && [layer superlayer] != nil && superview != nil && [superview isFlipped];
+
+        [layer setAnchorPoint: CGPointMake(0, 0)];
+        [layer setPosition: root ? CGPointMake(0, 0) : self->_frame.origin];
+        [layer setGeometryFlipped: [self isFlipped] != superFlipped];
+    } else if ([layer superlayer] == nil) {
         [layer setAnchorPoint: CGPointMake(0, 0)];
         [layer setPosition: CGPointMake(0, 0)];
     } else if (superview != nil && [superview isFlipped]) {
@@ -912,17 +986,21 @@ static void configureLayerPosition(NSView *self) {
 }
 
 // -setFrameTransform: turns the view about its frame origin, in the coordinates of its superview. The layer turns about its
-// anchor point, which is the layer's position (see configureLayerPosition), so the transform is the layer's own. Layer
-// coordinates have their y axis pointing up, so for the layer of a view in a flipped superview the transform is mirrored
-// (F * M * F, F = scale(1, -1)): a quarter turn then still goes the same way on the screen, and a translation along y still
-// goes down.
+// anchor point, which is the layer's position (see configureLayerPosition), so the transform is the layer's own. In the new
+// layout the layer is placed in the coordinates of the superview's layer, which have the superview's flipping, so the
+// transform is the view's. In the old layout layer coordinates have their y axis pointing up, so for the layer of a
+// view in a flipped superview the transform is mirrored (F * M * F, F = scale(1, -1)): a quarter turn then still goes the same
+// way on the screen, and a translation along y still goes down.
 // QUIRK: the origin of the view stays where it is and the rest turns about it, not the center of the view. Not documented (a
 // private method). Evidence: black-box observation on macOS 26.7.3 and 10.14.4 (tier 2): a 40 x 20 view with its frame origin at (100, 100)
 // in an unflipped and in a flipped superview, turned by a quarter turn, covers x 80..100 and 40 points of y starting at the
 // origin (up in the unflipped superview, down in the flipped one), which is the box a turn about the frame origin gives; a
 // translation of 10 in y moves it 10 up, or 10 down in the flipped superview. The layer there has anchor point (0, 0),
-// position (100, 100) and the transform as its affine transform (10.14.4 draws the same boxes with a view that has
-// no layer; there is no maskView there). Test: appkit-view-frame-transform.
+// position (100, 100) and, in the new layout (26.7.3, and 10.14.4 for a program linked against SDK 10.8 or later), the view's
+// transform as its affine transform in the flipped superview too (the layer's own coordinates are flipped there, see
+// layersUseGeometryFlipped), and the mirrored one in the old layout (10.14.4, SDK 10.7 or earlier; 10.14.4 draws the same
+// boxes with a view that has no layer; there is no maskView there).
+// Test: appkit-view-frame-transform, appkit-layer-flipped-geometry-sdk.
 static void configureLayerFrameTransform(NSView *self) {
     CALayer *layer = self->_layer;
 
@@ -930,7 +1008,7 @@ static void configureLayerFrameTransform(NSView *self) {
         return;
 
     CGAffineTransform m = NS_EXTRA(NSView, self)->_frameTransform;
-    if ([layer superlayer] != nil && [self->_superview isFlipped]) {
+    if (!layersUseGeometryFlipped() && [layer superlayer] != nil && [self->_superview isFlipped]) {
         CGAffineTransform flip = CGAffineTransformMakeScale(1, -1);
         m = CGAffineTransformConcat(CGAffineTransformConcat(flip, m), flip);
     }
@@ -961,9 +1039,9 @@ static inline void configureLayerGeometry(NSView *self) {
     [layer setBounds: self->_bounds];
     configureLayerFrameTransform(self);
 
-    // The sublayers of a flipped view are placed from its bounds, so they
+    // In the old layout the sublayers of a flipped view are placed from its bounds, so they
     // move when the bounds change even if the subviews' frames stay.
-    if ([self isFlipped])
+    if (!layersUseGeometryFlipped() && [self isFlipped])
         for (NSView *child in self->_subviews)
             configureLayerPosition(child);
 
@@ -1605,7 +1683,11 @@ static void sendHiddenStateChange(NSView *view, BOOL hidden) {
 
     point = [self convertPoint: point fromView: [self superview]];
 
-    if (NSMouseInRect(point, [self visibleRect], [self isFlipped]) == NO) {
+    // Only the view's own area counts, not what its ancestors leave visible, so a
+    // superview that passes points on reaches subviews beyond its bounds.
+    // Evidence: black-box observation of -hitTest: on macOS 10.14.4 and 26.7.3 (tier 2).
+    // Test: tests/appkit-view-hittest-own-bounds.m
+    if (NSMouseInRect(point, [self bounds], [self isFlipped]) == NO) {
         return nil;
     } else {
         // Subviews are ordered back to front so we need to go
@@ -1812,6 +1894,11 @@ static NSRect layerContextClipRect(NSView *self) {
     return clip;
 }
 
+// How many passes are in their -layout calls, after the solve, and how many views the solver sizes are being
+// given a frame by those calls (their subviews' resulting frames are no layout input either). Per thread: a view
+// that is laid out off the main thread has its own phase.
+static __thread int layoutPhaseDepth, layoutPhaseSizedDepth;
+
 // Something a layout pass reads changed (a frame, a constraint, an intrinsic size, the view tree): the
 // next display cycle lays the window out again.
 static void layoutInputsChanged(NSView *self) {
@@ -1819,11 +1906,25 @@ static void layoutInputsChanged(NSView *self) {
     [self->_window setViewsNeedDisplay: YES];
 }
 
+// A frame given in the -layout calls of a pass to a view the solver sizes (translatesAutoresizingMaskIntoConstraints = NO),
+// and the frames of the subviews that follow it, are not what the next pass solves from: it solves that view from its
+// constraints again, so the pass that wrote the solver's frame over the one a host's -layout then set would repeat
+// at every display cycle.
+// QUIRK: a frame that the host's -layout gives such a view is not undone by a later pass (macOS 26.1,
+// MAC-EVIDENCE P22 mode 1: the document view is at the host's size after every pass, idle ones included; the
+// test passes on macOS 26.7.3 and Mac OS X 10.14.4, x86_64).
+// Not documented; tier 2. Test: tests/appkit-layout-superview-layout-after-solve.m
+static BOOL frameIsGivenBySolverSizedLayout(NSView *self) {
+    return layoutPhaseDepth > 0 && !NS_EXTRA(NSView, self)->_translatesAutoresizingMaskIntoConstraints;
+}
+
 // The geometry of a view that is in no view tree (no window, superview or subviews) takes part in
 // no other view's layout; a scroll view resizes its removed scrollers, for one. Its own -layout
 // still runs when it is laid out, as its needsLayout is set.
 static BOOL geometryIsLayoutInput(NSView *self) {
     if (DarlingLayoutIsPlacing(self))
+        return NO;
+    if (layoutPhaseSizedDepth > 0)
         return NO;
     return self->_window != nil || self->_superview != nil || [self->_subviews count] != 0;
 }
@@ -1858,7 +1959,8 @@ static BOOL applyFrame(NSView *self, NSRect frame) {
     // Test: tests/appkit-layout-repeat-passes.m (frame size change sets needsLayout)
     if (!NSEqualSizes(self->_frame.size, frame.size))
         NS_EXTRA(NSView, self)->_needsLayout = YES;
-    if (geometryIsLayoutInput(self))
+    BOOL givenBySizedLayout = frameIsGivenBySolverSizedLayout(self);
+    if (geometryIsLayoutInput(self) && !givenBySizedLayout)
         layoutInputsChanged(self);
 
     if (self->_bounds.size.width == 0 || self->_bounds.size.height == 0) {
@@ -1888,7 +1990,14 @@ static BOOL applyFrame(NSView *self, NSRect frame) {
                                                         // tracking areas
 
     if (NS_EXTRA(NSView, self)->_autoresizesSubviews) {
-        [self resizeSubviewsWithOldSize: oldSize];
+        if (givenBySizedLayout)
+            ++layoutPhaseSizedDepth;
+        @try {
+            [self resizeSubviewsWithOldSize: oldSize];
+        } @finally {
+            if (givenBySizedLayout)
+                --layoutPhaseSizedDepth;
+        }
     }
 
     updateLayerContextFrames(self);
@@ -2073,6 +2182,10 @@ static int setWindowDepth;
     if (_layer != nil)
         [self _removeLayerFromSuperlayer];
     _superview = superview;
+    // The cached transforms to the window follow the superview chain. -_setWindow: places the native windows
+    // of root layers from them (layerContextFrame).
+    // Test: tests/appkit-layer-backed-subtree-origin.m
+    invalidateTransform(self);
     [self _updateLayerVisibility];
     if (_layer != nil && _superview != nil)
         [self _addLayerToSuperlayer];
@@ -2080,10 +2193,18 @@ static int setWindowDepth;
     [_window invalidateCursorRectsForView: self]; // this also invalidates
                                                   // tracking areas
 
-    [self setNextResponder: superview];
+    // A view's controller sits between the view and its superview in the responder chain (-[NSViewController setView:]
+    // puts it there), so it is the controller that follows the superview.
+    NSViewController *controller = NS_EXTRA(NSView, self)->_viewController;
+    if (controller != nil && [self nextResponder] == controller)
+        [controller setNextResponder: superview];
+    else
+        [self setNextResponder: superview];
 }
 
 - (void) _insertSubview: (NSView *) view atIndex: (NSInteger) index {
+    if (view == nil)
+        return;
 
     [view retain];
 
@@ -2177,6 +2298,9 @@ static int setWindowDepth;
          positioned: (NSWindowOrderingMode) ordering
          relativeTo: (NSView *) relativeTo
 {
+    if (view == nil)
+        return;
+
     NSUInteger index = [_subviews indexOfObjectIdenticalTo: relativeTo];
 
     if (index == NSNotFound)
@@ -3132,7 +3256,8 @@ static char inputContextKey;
     if (!value) {
         if (NS_EXTRA(NSView, self)->_wantsLayer) {
             NS_EXTRA(NSView, self)->_wantsLayer = NO;
-            [self _removeLayerBackedViewsFromTree];
+            if ([_superview layer] == nil)
+                [self _removeLayerBackedViewsFromTree];
         }
     } else {
         if (!NS_EXTRA(NSView, self)->_wantsLayer) {
@@ -3165,6 +3290,11 @@ static char inputContextKey;
             [[_superview layer] replaceSublayer: _layer with: value];
             [_layer release];
             _layer = value;
+
+            // The new layout puts a layer set in place of another one where the view is at once; the old one leaves it
+            // unplaced until the view is next placed (observed on 10.14.4 with SDK 10.7 and SDK 10.14).
+            if (layersUseGeometryFlipped())
+                configureLayerGeometry(self);
 
             // The CALayerContext is created on the wantsLayer path
             // (-_addLayerToSuperlayer), so replacing the layer here left the new
@@ -3360,6 +3490,16 @@ static void clearNeedsDisplay(NSView *self) {
     return link;
 }
 
+static NSView *displayRootView(NSView *view) {
+    NSView *opaque = [view opaqueAncestor];
+    if (opaque != nil)
+        return opaque;
+    NSView *root = view;
+    while ([root superview] != nil)
+        root = [root superview];
+    return root;
+}
+
 - (void) setNeedsDisplay: (BOOL) flag {
     NS_EXTRA(NSView, self)->_needsDisplay = flag;
 
@@ -3371,9 +3511,9 @@ static void clearNeedsDisplay(NSView *self) {
         // What is behind a view that does not fill its bounds is part of what has to be redrawn, as for
         // -setNeedsDisplayInRect:. Without it an opaque ancestor that already has a smaller area
         // invalid clips the redraw to that area, and the new content is drawn over the old.
-        NSView *opaqueAncestor = [self opaqueAncestor];
-        if (opaqueAncestor != nil && opaqueAncestor != self)
-            [opaqueAncestor setNeedsDisplayInRect: [self convertRect: [self visibleRect] toView: opaqueAncestor]];
+        NSView *target = displayRootView(self);
+        if (target != self)
+            [target setNeedsDisplayInRect: [self convertRect: [self visibleRect] toView: target]];
         [[self window] setViewsNeedDisplay: YES];
     }
 }
@@ -3402,10 +3542,10 @@ static void clearNeedsDisplay(NSView *self) {
         // We also needs to be sure all of our superviews will properly redraw
         // this area, even if they are smart about what to redraw (using
         // needsDisplayInRect:)
-        NSView *opaqueAncestor = [self opaqueAncestor];
-        if (opaqueAncestor != self) {
-            NSRect dirtyRect = [self convertRect: rect toView: opaqueAncestor];
-            [opaqueAncestor setNeedsDisplayInRect: dirtyRect];
+        NSView *target = displayRootView(self);
+        if (target != self) {
+            NSRect dirtyRect = [self convertRect: rect toView: target];
+            [target setNeedsDisplayInRect: dirtyRect];
         }
     }
 
@@ -3609,16 +3749,15 @@ static NSView *viewBeingPrinted = nil;
     // This method returns all the rects being drawn concerning the view
     // That's all of the dirty rects from the view, but also all the ones
     // from the superview that might have caused the redraw.
-    // Since invalidating a rect also invalidates the first opaque superview,
-    // only the opaque views need to be checked
+    // Since invalidating a rect also invalidates the display root view,
+    // check it rather than only opaque ancestors.
     *rects = NS_EXTRA(NSView, self)->_rectsBeingRedrawn;
     *count = NS_EXTRA(NSView, self)->_rectsBeingRedrawnCount;
 
     if (NS_EXTRA(NSView, self)->_rectsBeingRedrawn == NULL) {
-        NSView *opaqueAncestor = [self opaqueAncestor];
+        NSView *opaqueAncestor = displayRootView(self);
         if (opaqueAncestor != self) {
-            // Ask our opaque ancestor what to draw. opaqueAncestor is nil when
-            // nothing up the chain is opaque; a message to nil fills in nothing.
+            // Ask our display root what to draw.
             const NSRect *ancestorRects = NULL;
             NSInteger ancestorRectsCount = 0;
             [opaqueAncestor getRectsBeingDrawn: &ancestorRects
@@ -3640,12 +3779,11 @@ static NSView *viewBeingPrinted = nil;
                 *count = rectsCount;
             }
         } else {
-            // We're opaque - concatenate our invalid rect with the one from the
-            // previous opaque view
+            // We're opaque or the root - concatenate our invalid rect with the one from the
+            // ancestor display root view.
             NSView *view = [self superview];
             if (view) {
-                NSView *opaqueAncestor = [view opaqueAncestor];
-                // Stay empty when no ancestor is opaque (opaqueAncestor is nil).
+                NSView *opaqueAncestor = displayRootView(view);
                 const NSRect *ancestorRects = NULL;
                 NSInteger ancestorRectsCount = 0;
                 [opaqueAncestor getRectsBeingDrawn: &ancestorRects
@@ -3854,11 +3992,11 @@ display_subviews:
 }
 
 - (void) displayRect: (NSRect) rect {
-    NSView *opaque = [self opaqueAncestor];
+    NSView *target = displayRootView(self);
 
-    if (opaque != self)
-        rect = [self convertRect: rect toView: opaque];
-    [opaque displayRectIgnoringOpacity: rect];
+    if (target != self)
+        rect = [self convertRect: rect toView: target];
+    [target displayRectIgnoringOpacity: rect];
 }
 
 - (void) displayRectIgnoringOpacity: (NSRect) rect {
@@ -4480,12 +4618,6 @@ static CGFloat backingScaleFactor(NSView *view) {
                                        self, NSStringFromRect(_frame)];
 }
 
-// XXX: this probably shouldn't be here, but it's a convenient way for CALayers to request a re-render
-- (void)displayLayer: (CALayer*)layer
-{
-    [self display];
-}
-
 + (IBMetricsTable *) ibLayoutMetrics {
     NSUnimplementedMethod();
     return nil;
@@ -4780,15 +4912,15 @@ static NSMutableArray *installedViewLayoutGuides(NSView *view, BOOL create) {
     NS_EXTRA(NSView, self)->_layerUsesCoreImageFilters = flag;
 }
 
-// The layer's y axis points up, so a flipped view's y axis is mirrored within
-// its bounds to get to layer coordinates (and back, which is the same
-// mirroring).
-// QUIRK: macOS 10.14 mirrors like this; macOS 26 returns the value unchanged
-// for a layer-backed flipped view. We follow the older behaviour, as the
-// older platform is the wider one. Evidence: black-box observation on macOS
-// 10.14.4 and 26.7.3 (tier 2). Test: appkit-view-geometry-api.
+// In the old layout the layer's y axis points up, so a flipped view's y axis is mirrored within its bounds to get to
+// layer coordinates (and back, which is the same mirroring). In the new layout the layer's own coordinates are
+// flipped like the view's (geometryFlipped), so the value is unchanged.
+// QUIRK: the old layout mirrors like this; the new one returns the value unchanged for a layer-backed flipped view. Which one
+// applies follows the layer layout, see layersUseGeometryFlipped. Evidence: black-box observation on macOS 10.14.4 (x86_64
+// and i386, SDK 10.7: mirrored, SDK 10.14: unchanged) and 26.7.3 (unchanged), tier 2.
+// Test: appkit-view-geometry-api (old layout), appkit-layer-flipped-geometry-sdk (both).
 - (NSPoint) _layerPoint: (NSPoint) point {
-    if ([self layer] == nil || ![self isFlipped])
+    if ([self layer] == nil || ![self isFlipped] || layersUseGeometryFlipped())
         return point;
     NSRect bounds = [self bounds];
     point.y = NSMinY(bounds) + NSMaxY(bounds) - point.y;
@@ -4812,7 +4944,7 @@ static NSMutableArray *installedViewLayoutGuides(NSView *view, BOOL create) {
 }
 
 - (NSRect) convertRectToLayer: (NSRect) rect {
-    if ([self layer] == nil || ![self isFlipped])
+    if ([self layer] == nil || ![self isFlipped] || layersUseGeometryFlipped())
         return rect;
     NSRect bounds = [self bounds];
     rect.origin.y = NSMinY(bounds) + NSMaxY(bounds) - NSMaxY(rect);
@@ -4981,7 +5113,12 @@ static NSMutableArray *installedViewLayoutGuides(NSView *view, BOOL create) {
         // laid out by the next one.
         generation = DarlingLayoutGeneration();
         DarlingLayoutSubtree(self);
-        [self _layoutSubtreeAfterUpdatingConstraints];
+        ++layoutPhaseDepth;
+        @try {
+            [self _layoutSubtreeAfterUpdatingConstraints];
+        } @finally {
+            --layoutPhaseDepth;
+        }
         if (![self _subtreeNeedsUpdateConstraints])
             break;
     }
