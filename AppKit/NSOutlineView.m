@@ -67,6 +67,7 @@ NSString *const NSOutlineViewShowHideButtonKey =
 - (BOOL) _isGroupRow: (NSInteger) row;
 - (BOOL) _delegateMakesCellViews;
 - (NSCell *) _dataCellForTableColumn: (NSTableColumn *) column row: (NSInteger) row fromDelegate: (BOOL *) fromDelegate;
+- (BOOL) _drawGroupDataCellAtRow: (NSInteger) row;
 - (void) _recycleAllCellViews;
 - (BOOL) delegateShouldSelectRow: (NSInteger) row;
 - (BOOL) _userSelectRowIndexes: (NSIndexSet *) indexes byExtendingSelection: (BOOL) extend;
@@ -82,6 +83,9 @@ NSString *const NSOutlineViewShowHideButtonKey =
 - (void) dataSourceSetObjectValue: (id) object
                    forTableColumn: (NSTableColumn *) tableColumn
                               row: (NSInteger) row;
+- (void) _proposeDropForPoint: (NSPoint) point;
+- (NSInteger) _dropIndicatorRow;
+- (NSRect) _drawingFrameOfCellAtColumn: (NSInteger) column row: (NSInteger) row;
 
 @end
 
@@ -90,6 +94,11 @@ NSString *const NSOutlineViewShowHideButtonKey =
 - (void) _setSelectedRowIndexes: (NSIndexSet *) value announce: (BOOL) announce;
 - (void) _establishBindingsWithDestinationIfUnbound: (id) destination;
 - (void) _boundValuesChanged;
+@end
+
+@interface NSOutlineView ()
+- (void) loadRootItem;
+- (NSArray *) _itemsAtRows: (NSIndexSet *) rows;
 @end
 
 @implementation NSOutlineView
@@ -459,16 +468,16 @@ static inline id childOfItemAtIndex(NSOutlineView *self, id item,
 {
     BOOL noteNumberOfRowsChanged = NO;
     // The nil root is always expanded; only its children can be expanded.
-    BOOL expandThisItem = item != nil;
+    BOOL expandThisItem = item != nil && !isItemExpanded(self, item);
 
     if (item != nil && ![self isExpandable: item])
-        return YES;
+        return NO;
 
     if (expandThisItem &&
         [_delegate respondsToSelector: @selector(outlineView:
                                                shouldExpandItem:)])
         if ([_delegate outlineView: self shouldExpandItem: item] == NO)
-            expandThisItem = NO;
+            return NO;
 
     if (expandThisItem) {
         NSDictionary *userInfo = [NSDictionary
@@ -502,7 +511,7 @@ static inline id childOfItemAtIndex(NSOutlineView *self, id item,
         }
     }
 
-    return YES;
+    return noteNumberOfRowsChanged;
 }
 
 - _objectValueForTableColumn: (NSTableColumn *) column byItem: (id) item {
@@ -592,7 +601,7 @@ static inline id childOfItemAtIndex(NSOutlineView *self, id item,
 // The selection after the rows under the item at itemRow, through lastRow, go away: the rows after them move up, and a
 // selected row under the item is no longer selected (the item does not become selected instead). Observed on macOS 26.7.3
 // and Mac OS X 10.14.4 (black-box, tests/appkit-outline-view-collapse-selection.m).
-- (NSIndexSet *) _selectionAfterCollapsingRow: (NSInteger) itemRow subtreeEnd: (NSInteger) lastRow {
+- (NSMutableIndexSet *) _selectionAfterCollapsingRow: (NSInteger) itemRow subtreeEnd: (NSInteger) lastRow {
     NSIndexSet *selected = [self selectedRowIndexes];
     NSMutableIndexSet *result = [NSMutableIndexSet indexSet];
 
@@ -606,7 +615,7 @@ static inline id childOfItemAtIndex(NSOutlineView *self, id item,
 }
 
 - (void) collapseItem: (id) item collapseChildren: (BOOL) collapseChildren {
-    BOOL collapseThisItem = item != nil;
+    BOOL collapseThisItem = item != nil && isItemExpanded(self, item);
 
     if (collapseThisItem &&
         [_delegate respondsToSelector: @selector(outlineView:
@@ -630,7 +639,11 @@ static inline id childOfItemAtIndex(NSOutlineView *self, id item,
         if (itemRow >= 0)
             while (lastRow + 1 < [self numberOfRows] && [self levelForRow: lastRow + 1] > itemLevel)
                 lastRow++;
-        NSIndexSet *selection = itemRow >= 0 ? [self _selectionAfterCollapsingRow: itemRow subtreeEnd: lastRow] : nil;
+        NSMutableIndexSet *selection = itemRow >= 0 ? [self _selectionAfterCollapsingRow: itemRow subtreeEnd: lastRow] : nil;
+        NSIndexSet *previousSelection = [self selectedRowIndexes];
+        BOOL announceSelectionChange = selection != nil && [selection count] < [previousSelection count];
+        if (selection != nil && [selection count] == 0 && ![self allowsEmptySelection] && [previousSelection count] > 0 && itemRow >= 0)
+            [selection addIndex: (NSUInteger) itemRow];
 
         retainItem(self, item);
         NSMapInsert(NS_EXTRA(NSOutlineView, self)->_itemToExpansionState, item, (void *) NO);
@@ -639,8 +652,8 @@ static inline id childOfItemAtIndex(NSOutlineView *self, id item,
         // Set before the row count is noted: that announces nothing more, as no index is out of range any more. A change
         // is announced only when selected rows went away; rows that only moved keep the same items selected (macOS 26.7.3
         // and Mac OS X 10.14.4 post no selection change then).
-        if (selection != nil && ![selection isEqualToIndexSet: [self selectedRowIndexes]])
-            [self _setSelectedRowIndexes: selection announce: [selection count] < [[self selectedRowIndexes] count]];
+        if (selection != nil && ![selection isEqualToIndexSet: previousSelection])
+            [self _setSelectedRowIndexes: selection announce: announceSelectionChange];
         [self noteNumberOfRowsChanged];
 
         [[NSNotificationCenter defaultCenter]
@@ -1310,11 +1323,24 @@ static void keepExpansionStateOfHiddenItems(NSOutlineView *self, NSMapTable *kep
         [_delegate outlineView: self didRemoveRowView: rowView forRow: row];
 }
 
+// A cell view gets the value its data source has for its item. With bound content and no such data source it gets the
+// model object of the item's tree node.
+// QUIRK: an outline view bound to a tree controller sets the objectValue of the cell views its delegate makes, to the
+// represented object of the item's node (not the node). Not documented. Evidence: black-box observation on macOS 26.1
+// (tier 2), probe p29: "[outline] objectValue of a cell view the delegate did not give one: class Node" (the model
+// class; a tree node would be NSTreeNode). Not observed: a view whose delegate gave it an object value (it is replaced
+// here, as a reused view would otherwise keep its last row's object) and a group row (treated like the other rows).
+// Test: tests/appkit-outline-view-navigator.m
 - (void) _setObjectValueOfCellView: (NSView *) view column: (NSTableColumn *) column row: (NSInteger) row {
-    if (![view respondsToSelector: @selector(setObjectValue:)] ||
-        ![_dataSource respondsToSelector: @selector(outlineView:objectValueForTableColumn:byItem:)])
+    if (![view respondsToSelector: @selector(setObjectValue:)])
         return;
-    [(id) view setObjectValue: [_dataSource outlineView: self objectValueForTableColumn: column byItem: [self itemAtRow: row]]];
+    id item = [self itemAtRow: row];
+
+    if ([_dataSource respondsToSelector: @selector(outlineView:objectValueForTableColumn:byItem:)])
+        [(id) view setObjectValue: [_dataSource outlineView: self objectValueForTableColumn: column byItem: item]];
+    else if (!usesDataSourceContent(self) && [self _binderForBinding: @"content"] != nil &&
+             [item isKindOfClass: [NSTreeNode class]])
+        [(id) view setObjectValue: [item representedObject]];
 }
 
 - (BOOL) _isGroupRow: (NSInteger) row {
@@ -1365,6 +1391,13 @@ static void keepExpansionStateOfHiddenItems(NSOutlineView *self, NSMapTable *kep
     if (row < 0 || row >= [self numberOfRows])
         [NSException raise: NSInvalidArgumentException
                     format: @"invalid row in drawRow:clipRect:"];
+
+    // The disclosure triangle of an expandable item is drawn on top of its group cell (observed on macOS 26.1).
+    if ([self _drawGroupDataCellAtRow: row]) {
+        if (_outlineTableColumn != nil)
+            [self _drawOutlineCellAtRow: row];
+        return;
+    }
 
     for (; drawThisColumn < NSMaxRange(visibleColumns); drawThisColumn++) {
         if ([[_tableColumns objectAtIndex: drawThisColumn] isHidden])
@@ -1639,9 +1672,11 @@ static void keepExpansionStateOfHiddenItems(NSOutlineView *self, NSMapTable *kep
     }
 }
 
-// The tree controller replaced its nodes: expansion state keyed by the old ones is stale.
+// A tree controller that replaced its nodes leaves expansion state keyed by the old ones. While the outline view retains
+// its items they stay alive during the reload, which forgets what it does not find again, and a node the controller kept
+// (one item's children changed) keeps its state. Without that retaining an old node's address may be a new node's.
 - (void) _boundValuesChanged {
-    if (!usesDataSourceContent(self))
+    if (!usesDataSourceContent(self) && NS_EXTRA(NSOutlineView, self)->_doesNotRetainItems)
         NSResetMapTable(NS_EXTRA(NSOutlineView, self)->_itemToExpansionState);
     [super _boundValuesChanged];
 }

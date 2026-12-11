@@ -39,6 +39,14 @@ NSString *const NSSplitViewDidResizeSubviewsNotification =
 NSString *const NSSplitViewWillResizeSubviewsNotification =
         @"NSSplitViewWillResizeSubviewsNotification";
 
+@interface NSSplitView ()
+- (NSArray *) _arrangedList;
+- (CGFloat) _lengthOfSubview: (NSView *) view;
+- (void) _restoreDividerPositions;
+- (CGFloat) _leadingEdgeOfDividerAtIndex: (NSUInteger) index;
+- (void) _getRoomStart: (CGFloat *) start length0: (CGFloat *) length0 length1: (CGFloat *) length1 aroundDividerAtIndex: (NSInteger) index;
+@end
+
 @implementation NSSplitView
 
 // Operated at once: the click that activates the window is delivered to it
@@ -703,6 +711,28 @@ static const char preferredLengthKey;
 
 static const char arrangedConstraintsKey;
 
+static const char forcedTranslatesKey;
+
+// A split view takes part in Auto Layout as a sized item when it translates its autoresizing mask (the constraints
+// that come from its frame), is the content view of its window, or appears in a constraint of its own or of any
+// ancestor. The constraints the split view created for its subviews are removed before this is asked.
+- (BOOL) _isSizedByConstraints {
+    if ([self translatesAutoresizingMaskIntoConstraints] || [[self window] contentView] == self)
+        return YES;
+    for (NSView *view = self; view != nil; view = [view superview])
+        for (NSLayoutConstraint *constraint in [view constraints])
+            if ([constraint firstItem] == self || [constraint secondItem] == self)
+                return YES;
+    return NO;
+}
+
+// Adding or removing a constraint that names the split view can change the answer above after the split view
+// updated its constraints (a container adds its constraints in its own -updateConstraints, which runs after its
+// subviews').
+- (void) _constraintNamingDidChange {
+    [self setNeedsUpdateConstraints: YES];
+}
+
 // When every visible arranged subview is laid out by constraints, the split view
 // provides the constraints that arrange them: the subviews follow one another
 // along the split axis separated by the divider thickness, fill the split view
@@ -712,6 +742,43 @@ static const char arrangedConstraintsKey;
 // below the priority at which a window resists resizing: it shares out the room
 // the split view has, and must not make the window grow or shrink to the lengths
 // the panes had when they were added.
+static NSLayoutConstraint *splitViewLengthConstraint(NSView *subview, NSLayoutAttribute length,
+                                                     CGFloat constant, NSLayoutPriority priority,
+                                                     NSString *identifier) {
+    CGFloat clamped = (isfinite(constant) && constant > 0) ? constant : 0;
+    NSLayoutConstraint *constraint = [NSLayoutConstraint constraintWithItem: subview
+                                                                  attribute: length
+                                                                  relatedBy: NSLayoutRelationEqual
+                                                                     toItem: nil
+                                                                  attribute: NSLayoutAttributeNotAnAttribute
+                                                                 multiplier: 1
+                                                                   constant: clamped];
+    [constraint setPriority: priority];
+    if (identifier != nil)
+        [constraint setIdentifier: identifier];
+    return constraint;
+}
+
+static NSLayoutPriority splitViewValidPriority(NSLayoutPriority priority) {
+    if (!isfinite(priority) || priority <= 0)
+        return 0;
+    if (priority > NSLayoutPriorityRequired)
+        return NSLayoutPriorityRequired;
+    return priority;
+}
+
+// Whether a constraint of the subview's own holds it: one it keeps for itself and its subviews, or one that an ancestor
+// keeps and that names it. The constraints this split view created for it are removed before this is asked.
+- (BOOL) _subviewHasConstraints: (NSView *) subview {
+    if ([[subview constraints] count] > 0)
+        return YES;
+    for (NSView *view = [subview superview]; view != nil; view = [view superview])
+        for (NSLayoutConstraint *constraint in [view constraints])
+            if ([constraint firstItem] == subview || [constraint secondItem] == subview)
+                return YES;
+    return NO;
+}
+
 - (void) updateConstraints {
     NSArray *old = objc_getAssociatedObject(self, &arrangedConstraintsKey);
 
@@ -724,23 +791,59 @@ static const char arrangedConstraintsKey;
     NSView *subview;
     BOOL allConstrained = YES;
 
-    // The split view switches its arranged subviews to constraint-based layout when
-    // the split view or any of them takes part in Auto Layout: a subview that
-    // already opted out, or one that carries constraints of its own. Otherwise
-    // they stay frame-based.
+    // The split view switches its arranged subviews to constraint-based layout when it takes part in Auto Layout
+    // as a sized item (see -_isSizedByConstraints) or when one of them takes part in it (it opted out of the autoresizing
+    // mask, or carries constraints of its own). A split view that opted out of the autoresizing mask, that no constraint
+    // names and whose subviews are plain is sized by the frame its owner gives it: it arranges its subviews by frame inside
+    // that frame, because pinning them to its edges would make the subviews' own minimum sizes the split view's size.
+    // QUIRK: tier 2 (black-box observation on macOS 26.1 by the contributor, and on macOS 26.7.3 with the plain pane cases
+    // of the test below): a split view that translates its mask or does not, with a plain pane (mask translated, no
+    // constraints on it), creates no constraints and both frames are kept, also after the app sets the split view's frame
+    // again and after the window grows (0 constraints on the split view and the pane, S and P (0,0,1188,1124) at first, set
+    // and grow). A pane that is itself TAMIC NO with >= 200 constraints is pinned, whatever the split view's mask: with the
+    // mask translated both frames stay, without it the unnamed split view ends 200 wide and 1124 tall because macOS also
+    // adds NSSplitView.PreferredSize.0 and NSSplitView.FallbackSize.0 (== 1124, priority 250) on the split axis. A pane
+    // that translates its mask but carries constraints of its own in a split view that no constraint names is pinned as
+    // well (macOS 26.7.3: the split view ends 200 x 200 in the three ways a host can size it,
+    // appkit-split-view-no-translate-keeps-size.m, modes set-once, host-layout and host-setFrameSize).
+    // Test: tests/appkit-split-view-no-translate-keeps-size.m, tests/appkit-splitview-pinned-constraints.m
     BOOL constraintBased = ![self translatesAutoresizingMaskIntoConstraints];
+    BOOL subviewTakesPart = NO;
 
     for (subview in [self _arrangedList]) {
         if ([self isSubviewCollapsed: subview])
             continue;
         [visible addObject: subview];
-        if (![subview translatesAutoresizingMaskIntoConstraints] || [[subview constraints] count] > 0)
+        BOOL hasConstraints = [self _subviewHasConstraints: subview];
+        BOOL forced = objc_getAssociatedObject(subview, &forcedTranslatesKey) != nil;
+        // QUIRK: a pane that opted out of the autoresizing mask but has no constraint of its own is not arranged by
+        // constraints: it is laid out by frame like a plain pane, and the split view turns its autoresizing mask back
+        // on. Evidence: black-box observation on macOS 26.7.3 and 10.14.4 (tier 2), probes
+        // mac-probes/r1209b-host6/h6b-sv2.m and h6b-sv3.m: after a layout pass such a pane reads
+        // translatesAutoresizingMaskIntoConstraints == YES, the split view has no constraints and the panes keep their
+        // frames (a split view that no constraint names). Test: tests/appkit-splitview-plain-pane.m
+        if (![subview translatesAutoresizingMaskIntoConstraints] && !forced && !hasConstraints)
+            [subview setTranslatesAutoresizingMaskIntoConstraints: YES];
+        if ((![subview translatesAutoresizingMaskIntoConstraints] && !forced) || hasConstraints)
+            subviewTakesPart = YES;
+        if (![subview translatesAutoresizingMaskIntoConstraints] || hasConstraints)
             constraintBased = YES;
     }
+    if (!subviewTakesPart && ![self _isSizedByConstraints])
+        constraintBased = NO;
     if (constraintBased) {
-        for (subview in visible)
+        for (subview in visible) {
+            if ([subview translatesAutoresizingMaskIntoConstraints])
+                objc_setAssociatedObject(subview, &forcedTranslatesKey, [NSNumber numberWithBool: YES], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             [subview setTranslatesAutoresizingMaskIntoConstraints: NO];
+        }
     } else {
+        // Subviews this split view switched earlier go back to the frame they are laid out by.
+        for (subview in [self _arrangedList])
+            if (objc_getAssociatedObject(subview, &forcedTranslatesKey) != nil) {
+                objc_setAssociatedObject(subview, &forcedTranslatesKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                [subview setTranslatesAutoresizingMaskIntoConstraints: YES];
+            }
         allConstrained = NO;
     }
 
@@ -760,8 +863,12 @@ static const char arrangedConstraintsKey;
         NSView *tieAnchor = nil;
         CGFloat tieAnchorLength = 0;
 
+        // A single pane keeps its holding priority on these constraints, also above the priority of the window size
+        // (macOS 10.14.4 and 26.7.3); with several panes they stay below the proportional sharing.
+        NSLayoutPriority maxPreferred = count > 1 ? tiePriority - 1 : NSLayoutPriorityRequired - 1;
+
         for (subview in visible) {
-            NSLayoutPriority priority = [self _holdingPriorityOfSubview: subview];
+            NSLayoutPriority priority = splitViewValidPriority([self _holdingPriorityOfSubview: subview]);
 
             if (priority < lowest)
                 lowest = priority;
@@ -770,7 +877,8 @@ static const char arrangedConstraintsKey;
         for (i = 0; i < count; ++i) {
             subview = [visible objectAtIndex: i];
             CGFloat subviewLength = [self _preferredLengthOfSubview: subview];
-            NSLayoutPriority priority = [self _holdingPriorityOfSubview: subview];
+            CGFloat clampedLength = (isfinite(subviewLength) && subviewLength > 0) ? subviewLength : 0;
+            NSLayoutPriority priority = splitViewValidPriority([self _holdingPriorityOfSubview: subview]);
 
             [created addObject: [NSLayoutConstraint constraintWithItem: subview attribute: startEdge relatedBy: NSLayoutRelationEqual
                                                                 toItem: i == 0 ? (id) self : [visible objectAtIndex: i - 1]
@@ -785,28 +893,44 @@ static const char arrangedConstraintsKey;
                                                                     toItem: self attribute: endEdge multiplier: 1 constant: 0]];
 
             if (priority > lowest) {
-                NSLayoutConstraint *hold = [NSLayoutConstraint constraintWithItem: subview attribute: length relatedBy: NSLayoutRelationEqual
-                                                                           toItem: nil attribute: NSLayoutAttributeNotAnAttribute
-                                                                       multiplier: 1 constant: subviewLength];
-                [hold setPriority: priority];
-                [created addObject: hold];
-            } else if (tieAnchor == nil) {
-                tieAnchor = subview;
-                tieAnchorLength = subviewLength;
+                [created addObject: splitViewLengthConstraint(subview, length, clampedLength, priority, nil)];
             } else {
-                // equal shares when either has no length yet
-                CGFloat ratio = tieAnchorLength > 0 && subviewLength > 0 ? subviewLength / tieAnchorLength : 1;
-                NSLayoutConstraint *tie = [NSLayoutConstraint constraintWithItem: subview attribute: length relatedBy: NSLayoutRelationEqual
-                                                                          toItem: tieAnchor attribute: length
-                                                                      multiplier: ratio constant: 0];
-                [tie setPriority: tiePriority];
-                [created addObject: tie];
+                if (priority > 0) {
+                    NSLayoutPriority prefPriority = MIN(priority, maxPreferred);
+                    NSString *prefID = [NSString stringWithFormat: @"NSSplitView.PreferredSize.%lu", (unsigned long) i];
+                    NSString *fallbackID = [NSString stringWithFormat: @"NSSplitView.FallbackSize.%lu", (unsigned long) i];
+                    [created addObject: splitViewLengthConstraint(subview, length, clampedLength, prefPriority, prefID)];
+                    [created addObject: splitViewLengthConstraint(subview, length, clampedLength, prefPriority, fallbackID)];
+                }
+
+                if (tieAnchor == nil) {
+                    tieAnchor = subview;
+                    tieAnchorLength = clampedLength;
+                } else {
+                    // equal shares when either has no length yet
+                    CGFloat ratio = tieAnchorLength > 0 && clampedLength > 0 ? clampedLength / tieAnchorLength : 1;
+                    NSLayoutConstraint *tie = [NSLayoutConstraint constraintWithItem: subview attribute: length relatedBy: NSLayoutRelationEqual
+                                                                              toItem: tieAnchor attribute: length
+                                                                          multiplier: ratio constant: 0];
+                    [tie setPriority: tiePriority];
+                    [created addObject: tie];
+                }
             }
         }
         [self addConstraints: created];
         objc_setAssociatedObject(self, &arrangedConstraintsKey, created, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     [super updateConstraints];
+}
+
+// A split view that arranges its subviews by frame fits them to its size in every layout pass, in proportion to
+// the lengths they have (macOS 10.14.4 and 26.7.3: panes added with other sizes fill the split view at the first pass,
+// and panes whose frames the application changed are fitted again at the next one). One that arranges them by
+// constraints leaves that to the solver. Test: tests/appkit-splitview-plain-pane.m
+- (void) layout {
+    [super layout];
+    if (objc_getAssociatedObject(self, &arrangedConstraintsKey) == nil)
+        [self adjustSubviews];
 }
 
 - (void) resizeSubviewsWithOldSize: (NSSize) oldSize {

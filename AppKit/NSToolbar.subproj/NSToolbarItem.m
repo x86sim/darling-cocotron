@@ -236,7 +236,7 @@ extern NSSize _NSToolbarIconSizeSmall;
     NS_EXTRA(NSToolbarItem, self)->_minSize = NSZeroSize;
     NS_EXTRA(NSToolbarItem, self)->_maxSize = NSZeroSize;
     NS_EXTRA(NSToolbarItem, self)->_visibilityPriority = NSToolbarItemVisibilityPriorityStandard;
-    NS_EXTRA(NSToolbarItem, self)->_autovalidates = NO;
+    NS_EXTRA(NSToolbarItem, self)->_autovalidates = YES;
     NS_EXTRA(NSToolbarItem, self)->_isEnabled = YES;
     NS_EXTRA(NSToolbarItem, self)->_badge = nil;
     [self _configureAsStandardItemIfNeeded];
@@ -346,6 +346,18 @@ static NSView *copyToolbarItemView(NSView *view) {
     return NS_EXTRA(NSToolbarItem, self)->_view;
 }
 
+// The view the toolbar shows, sizes and lays out for the item: the item's view. A subclass that draws its own view
+// without exposing it as -view (NSToolbarItemGroup) answers that one and calls -_contentViewDidChange when it changes.
+- (NSView *) _contentView {
+    return NS_EXTRA(NSToolbarItem, self)->_view;
+}
+
+- (void) _contentViewDidChange {
+    [NS_EXTRA(NSToolbarItem, self)->_enclosingView setSubview: [self _contentView]];
+    [NS_EXTRA(NSToolbarItem, self)->_toolbar _itemViewIntrinsicSizeDidChange: self];
+    [self _didChange];
+}
+
 // The size of an item whose view brings its own: the view's intrinsic content size, or in a dimension without
 // one the size its constraints fit it to, or else its frame. Black-box observation on macOS 26.7.3: a view sized
 // by width and height constraints gets that size whether or not it translates its autoresizing mask (also with an
@@ -353,11 +365,11 @@ static NSView *copyToolbarItemView(NSView *view) {
 // 50 x 10; a view without constraints gets its frame (tests/appkit-toolbar-item-view-constraint-size.m,
 // tests/appkit-toolbar-item-view-sizes.m).
 - (BOOL) _sizeFollowsView {
-    return NS_EXTRA(NSToolbarItem, self)->_view != nil && !NS_EXTRA(NSToolbarItem, self)->_hasExplicitSizes;
+    return [self _contentView] != nil && !NS_EXTRA(NSToolbarItem, self)->_hasExplicitSizes;
 }
 
 - (NSSize) _viewSize {
-    NSView *view = NS_EXTRA(NSToolbarItem, self)->_view;
+    NSView *view = [self _contentView];
     NSSize size = [view intrinsicContentSize];
     NSSize frameSize = [view frame].size;
     BOOL fitWidth = size.width == NSViewNoIntrinsicMetric;
@@ -428,8 +440,7 @@ static NSView *copyToolbarItemView(NSView *view) {
     view = [view retain];
     [NS_EXTRA(NSToolbarItem, self)->_view release];
     NS_EXTRA(NSToolbarItem, self)->_view = view;
-    [NS_EXTRA(NSToolbarItem, self)->_enclosingView setSubview: NS_EXTRA(NSToolbarItem, self)->_view];
-    [self _didChange];
+    [self _contentViewDidChange];
 }
 
 - (void) setMinSize: (NSSize) size {
@@ -577,14 +588,20 @@ static NSView *copyToolbarItemView(NSView *view) {
 - (void) validate {
     BOOL enabled = NO;
 
+    // Views can be arbitrarily complex - so let's not try to figure out
+    // what they want. Apple docs say validating an item with a custom view is
+    // the job of a subclass overriding this method. The view's own action and
+    // target (-action and -target forward to it) don't make the item validated
+    // by the responder chain either.
+    if ([self view] != nil)
+        return;
+
     id target = [NSApp targetForAction: [self action]
                                     to: [self target]
                                   from: nil];
 
-    if ([self action] == nil && [self view] != nil) {
-        // Views can be arbitrarily complex - so let's not try to figure out
-        // what they want. Apple docs say use a subclass to do more
-        // sophisticated validation in this case.
+    if ([self action] == nil && [self _contentView] != nil) {
+        // A group shown as its own control, with no action of its own, has nothing to validate against.
         enabled = YES;
     } else if ((target == nil) || ![target respondsToSelector: [self action]]) {
         enabled = NO;
@@ -649,12 +666,14 @@ static NSView *copyToolbarItemView(NSView *view) {
                                         _labelAttributesForSizeMode: sizeMode]];
     labelSize.width += 8; // label margins
 
+    CGFloat labelHeight = labelSize.height > 0 ? labelSize.height + 4 : 0;
+
     switch (displayMode) {
     case NSToolbarDisplayModeIconOnly:
         break;
 
     case NSToolbarDisplayModeLabelOnly:
-        result.height = labelSize.height;
+        result.height = labelHeight;
         if (result.width < labelSize.width)
             result.width = labelSize.width;
         break;
@@ -662,7 +681,7 @@ static NSView *copyToolbarItemView(NSView *view) {
     case NSToolbarDisplayModeIconAndLabel:
     case NSToolbarDisplayModeDefault:
     default:
-        result.height += labelSize.height;
+        result.height += labelHeight;
         if (result.width < labelSize.width)
             result.width = labelSize.width;
         break;
@@ -692,7 +711,7 @@ static NSView *copyToolbarItemView(NSView *view) {
 }
 
 - (CGFloat) _expandWidth: (CGFloat) width {
-    if ([self view] != nil) {
+    if ([self _contentView] != nil) {
         return MIN(width, [self maxSize].width);
     }
 
@@ -749,7 +768,7 @@ static NSView *copyToolbarItemView(NSView *view) {
     }
 
     if ([NS_EXTRA(NSToolbarItem, self)->_toolbar displayMode] != NSToolbarDisplayModeLabelOnly) {
-        if ([self view] == nil) {
+        if ([self _contentView] == nil) {
             NSImage *image = [self image];
             NSRect imageRect;
 

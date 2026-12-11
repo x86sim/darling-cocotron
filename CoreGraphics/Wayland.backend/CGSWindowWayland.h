@@ -43,17 +43,27 @@
 #define CGSWINDOWWAYLAND_H
 
 #import <CoreGraphics/CGSWindow.h>
+#import "WaylandLibrary.h"
+#ifdef WAYLAND_HAS_IOSURFACE
 #import <IOSurface/IOSurfaceRef.h>
+#endif
 #import "CGSConnectionWayland.h"
 
 @class CGSSurfaceWayland, WaylandColorManager;
+
+@protocol CGSWaylandSurfaceCommitObserver <NSObject>
+- (id) willCommitParentSurface;
+- (void) didCommitParentSurface: (id) token;
+@end
 
 // One of the two reusable buffers a UI layer window presents its backing with (see CGSWindowWaylandPresent.m).
 struct CGSWaylandPresentBuffer {
     struct wl_proxy *buffer;
     void *data;           // wl_shm mapping; NULL for a dma-buf buffer
     size_t size;
+#ifdef WAYLAND_HAS_IOSURFACE
     IOSurfaceRef surface; // the dma-buf's memory, retained while the buffer lives; NULL for wl_shm
+#endif
     int32_t width, height;
     uint32_t format;      // wl_shm format, used to reuse a matching buffer
     BOOL busy;            // attached and not yet released by the compositor
@@ -183,6 +193,7 @@ typedef enum {
     // Fullscreen: what was asked for, what the compositor said, and whether a change waits for its answer.
     BOOL _uiFullscreenRequested, _uiFullscreen, _uiFullscreenSettling;
     NSUInteger _uiSettleToken;
+    id<CGSWaylandSurfaceCommitObserver> _surfaceCommitObserver; // not retained
 }
 
 - (instancetype) initToplevelWithAttributes: (const CGSToplevelAttributes *) attributes
@@ -196,6 +207,8 @@ typedef enum {
 // The order of the window among the process' windows (see the connection's -orderedToplevelWindowIDs): larger is further
 // in front. A window that was never ordered or activated is behind those that were, the older window in front.
 - (uint64_t) orderRank;
+// Makes the window the first in the order of the process' windows.
+- (void) bumpOrder;
 // Whether the UI layer ordered the window in: shown, or held back from the compositor.
 - (BOOL) isOrderedIn;
 // Whether the window is a toplevel window of the UI layer (see CGSWindow.h).
@@ -272,6 +285,8 @@ typedef enum {
 - (void) alphaModifierAvailable;
 // The opacity the window lists in CGWindowListCopyWindowInfo().
 - (CGFloat) listedAlpha;
+- (void) setSurfaceCommitObserver: (id<CGSWaylandSurfaceCommitObserver>) observer;
+- (void) commitUISurface;
 
 @end
 

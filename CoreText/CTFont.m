@@ -148,8 +148,8 @@ static CTFontRef fontWithVariationOfAttributes(CTFontRef font, CTFontDescriptorR
 }
 
 static CTFontRef createFont(CGFontRef graphicsFont, CGFloat size) {
-    // A size of 0 means the default size of 12 points.
-    if (size == 0)
+    // A size of 0 or less means the default size of 12 points; NaN is kept.
+    if (size <= 0)
         size = 12;
     return (CTFontRef) [[KTFont alloc] initWithFont: graphicsFont size: size];
 }
@@ -457,8 +457,6 @@ static CTFontRef copyFontMatchingDescriptorTraits(CTFontRef base, CTFontDescript
                 hasSlant = YES;
         }
         num = CFDictionaryGetValue(traits, kCTFontWidthTrait);
-        if (num == NULL)
-            num = CFDictionaryGetValue(traits, CFSTR("NSCTFontProportionTrait"));
         if (num != NULL && CFGetTypeID(num) == CFNumberGetTypeID()) {
             if (CFNumberGetValue(num, kCFNumberCGFloatType, &width) && width == width)
                 hasWidth = YES;

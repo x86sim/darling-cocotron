@@ -190,10 +190,14 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
     return _role == CGSWaylandRoleToplevel && ![self isFloating];
 }
 
-// The window a floating window or a popup belongs to: for a popup the menu bar when it is shown,
-// else the window the user works in; for a floating window that window only. nil for none.
+// The window a floating window or a popup belongs to: for a popup the menu bar when the popup comes out of it, else the
+// window it comes out of (the window under the popup's top left corner: a menu of a window's own menu strip), else the
+// window the user works in; for a floating window that window only. nil for none. The popup is placed relative to the
+// window it is attached to, and a compositor places toplevel windows by itself, so only the window that the popup
+// belongs to puts the popup next to what it comes out of.
 - (CGSWindowWayland *) windowToAttachTo: (BOOL) allowBar {
-    CGSWindowWayland *bar = nil, *active = nil, *any = nil;
+    CGSWindowWayland *bar = nil, *active = nil, *any = nil, *under = nil, *underActive = nil;
+    BOOL popup = _level > kCGMainMenuWindowLevel;
     NSArray *windows = [_waylandConnection copyAllWindows];
     for (CGSWindow *candidate in windows) {
         CGSWindowWayland *window = (CGSWindowWayland *) candidate;
@@ -202,13 +206,28 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
             continue;
         if (window->_role == CGSWaylandRoleLayer) {
             bar = window;
-        } else if (![window isFloating]) {
-            if (window->_activated)
-                active = window;
-            any = window;
+        } else {
+            if (popup && CGRectContainsPoint(window->_frame, _frame.origin)) {
+                under = window;
+                if (window->_activated)
+                    underActive = window;
+            }
+            if (![window isFloating]) {
+                if (window->_activated)
+                    active = window;
+                any = window;
+            }
         }
     }
-    CGSWindowWayland *result = (allowBar && bar != nil) ? bar : active != nil ? active : any;
+    CGSWindowWayland *result;
+    if (allowBar && bar != nil && (under == nil || CGRectIntersectsRect(bar->_frame, _frame)))
+        result = bar;
+    else if (popup && underActive != nil)
+        result = underActive;
+    else if (popup && under != nil)
+        result = under;
+    else
+        result = (allowBar && bar != nil) ? bar : active != nil ? active : any;
     [result retain];
     [windows release];
     return [result autorelease];
@@ -445,12 +464,18 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
 // which is also what keeps them in front of a document window that is opened later. This is done only for
 // windows whose pixels the backend keeps and can put on the screen again (what a program draws into
 // a window), as a window that renders through a GL surface has nothing to show after it was unmapped.
+static void presentWindowContents(const void *bytes, size_t rowBytes, CGSize size, void *context);
+
+// Reads nothing of the contents of a window: for asking whether it has any.
+static void noContentsAction(const void *bytes, size_t rowBytes, CGSize size, void *context) {
+}
+
 - (void) mapFloatingWindowsAgain: (NSArray *) windows {
     for (CGSWindowWayland *window in windows) {
         if (window == self || window->_role != CGSWaylandRoleToplevel || !window->_shown ||
             ![window isFloating] || window->_levelParent != self)
             continue;
-        if (![window withContents: ^(const void *bytes, size_t rowBytes, CGSize size) {}])
+        if (![window withContentsFunction: noContentsAction context: NULL])
             continue;
         [window orderWindow: kCGSOrderOut relativeTo: nil];
         [window orderWindow: kCGSOrderIn relativeTo: nil];
@@ -596,7 +621,7 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
         BOOL activated = NO;
         struct wl_array *states = args[2].a;
         for (size_t i = 0; states != NULL && i < states->size / sizeof(uint32_t); i++) {
-            if (((uint32_t *) states->data)[i] == WP_TOPLEVEL_STATE_ACTIVATED)
+            if (WaylandArrayWord(states, i) == WP_TOPLEVEL_STATE_ACTIVATED)
                 activated = YES;
         }
         if (activated != _activated) {
@@ -710,6 +735,19 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
         [self applyUIAlpha];
 }
 
+- (void) setSurfaceCommitObserver: (id<CGSWaylandSurfaceCommitObserver>) observer {
+    _surfaceCommitObserver = observer;
+}
+
+- (void) commitUISurface {
+    if (_surface == NULL)
+        return;
+    id token = [_surfaceCommitObserver willCommitParentSurface];
+    union wl_argument none[1] = {{.o = NULL}};
+    WaylandMarshal(_surface, WP_SURFACE_COMMIT, NULL, 0, none);
+    [_surfaceCommitObserver didCommitParentSurface: token];
+}
+
 - (void) applyUIAlpha {
     _uiAlphaSet = YES;
     if (_surface == NULL || _waylandConnection->_alphaModifierManager == NULL)
@@ -729,8 +767,7 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
     WaylandMarshal(_alphaModifier, WP_ALPHA_MODIFIER_SURFACE_SET_MULTIPLIER, NULL, 0, value);
     // The multiplier is double-buffered: a surface that shows content takes it with its next commit.
     if (_uiConfigured) {
-        union wl_argument none[1] = {{.o = NULL}};
-        WaylandMarshal(_surface, WP_SURFACE_COMMIT, NULL, 0, none);
+        [self commitUISurface];
         [_waylandConnection flush];
     }
 }
@@ -971,7 +1008,8 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
 }
 
 - (CGSWaylandRole) wantedUIRole {
-    if (_uiHints.kind == kCGSToplevelKindDock && _waylandConnection->_layerShell != NULL)
+    if ((_uiHints.kind == kCGSToplevelKindDock || _uiHints.kind == kCGSToplevelKindDesktop) &&
+        _waylandConnection->_layerShell != NULL)
         return CGSWaylandRoleLayer;
     BOOL popupKind = _uiHints.kind == kCGSToplevelKindDropdownMenu || _uiHints.kind == kCGSToplevelKindPopupMenu ||
                      _uiHints.kind == kCGSToplevelKindTooltip;
@@ -984,6 +1022,8 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
 // The bar is anchored to the top, left and right edges, as tall as the window is, and keeps that strip free of other
 // windows (the exclusive zone).
 - (void) updateUILayerSize {
+    if (_uiHints.kind == kCGSToplevelKindDesktop)
+        return;   // anchored to all four edges, the compositor gives it the size of the output
     int32_t height = MAX(1, (int32_t) ceil(_uiFrame.size.height));
     union wl_argument size[2] = {{.u = 0}, {.u = (uint32_t) height}};
     WaylandMarshal(_layerSurface, WP_LAYER_SURFACE_SET_SIZE, NULL, 0, size);
@@ -992,8 +1032,18 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
 }
 
 - (void) createUILayerRole {
-    union wl_argument args[5] = {{.o = NULL}, {.o = (struct wl_object *) _surface}, {.o = NULL},
-                                 {.u = WP_LAYER_TOP}, {.s = "menubar"}};
+    // The desktop background: the bottom layer, on the output the frame lies on, over all of it and not moved by the
+    // exclusive zones of other surfaces (-1); the bar is anchored to the top edge.
+    BOOL desktop = _uiHints.kind == kCGSToplevelKindDesktop;
+    struct wl_proxy *output = NULL;
+    if (desktop) {
+        // The frame is in the space of -setToplevelFrame: (y up); the outputs are found in the display space (y down).
+        CGFloat mainHeight = CGDisplayBounds(CGMainDisplayID()).size.height;
+        output = [_waylandConnection outputProxyForDisplayRect: CGRectMake(_uiFrame.origin.x, mainHeight - CGRectGetMaxY(_uiFrame),
+                                                                           _uiFrame.size.width, _uiFrame.size.height)];
+    }
+    union wl_argument args[5] = {{.o = NULL}, {.o = (struct wl_object *) _surface}, {.o = (struct wl_object *) output},
+                                 {.u = desktop ? WP_LAYER_BACKGROUND : WP_LAYER_TOP}, {.s = desktop ? "desktop" : "menubar"}};
     _layerSurface = [_waylandConnection createObject: _waylandConnection->_layerShell
                                               opcode: WP_LAYER_SHELL_GET_LAYER_SURFACE
                                            interface: &zwlr_layer_surface_v1_interface
@@ -1003,9 +1053,17 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
     if (_layerSurface == NULL)
         return;
     _role = CGSWaylandRoleLayer;
-    union wl_argument anchor[1] = {{.u = WP_LAYER_ANCHOR_TOP | WP_LAYER_ANCHOR_LEFT | WP_LAYER_ANCHOR_RIGHT}};
+    union wl_argument anchor[1] = {{.u = desktop ? (WP_LAYER_ANCHOR_TOP | WP_LAYER_ANCHOR_BOTTOM | WP_LAYER_ANCHOR_LEFT | WP_LAYER_ANCHOR_RIGHT)
+                                                 : (WP_LAYER_ANCHOR_TOP | WP_LAYER_ANCHOR_LEFT | WP_LAYER_ANCHOR_RIGHT)}};
     WaylandMarshal(_layerSurface, WP_LAYER_SURFACE_SET_ANCHOR, NULL, 0, anchor);
-    [self updateUILayerSize];
+    if (desktop) {
+        union wl_argument size[2] = {{.u = 0}, {.u = 0}};
+        WaylandMarshal(_layerSurface, WP_LAYER_SURFACE_SET_SIZE, NULL, 0, size);
+        union wl_argument zone[1] = {{.i = -1}};
+        WaylandMarshal(_layerSurface, WP_LAYER_SURFACE_SET_EXCLUSIVE_ZONE, NULL, 0, zone);
+    } else {
+        [self updateUILayerSize];
+    }
     // The bar never takes the keyboard focus (the protocol default): a compositor that gives an on-demand surface the focus
     // when the pointer is over it would take it from the application's window, which then looks like the application losing
     // the focus, so the bar would hide, and show again once the focus came back, in a loop. The menus the bar opens grab
@@ -1227,10 +1285,8 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
             struct wl_array *states = args[2].a;
             _uiPending.activated = _uiPending.maximized = _uiPending.fullscreen = _uiPending.suspended = false;
             _uiPending.tiled = _uiPending.resizing = false;
-            const uint32_t *state;
-            if (states != NULL)
-                wl_array_for_each(state, states) {
-                    switch (*state) {
+            for (size_t i = 0; states != NULL && i < states->size / sizeof(uint32_t); i++) {
+                    switch (WaylandArrayWord(states, i)) {
                     case WP_TOPLEVEL_STATE_ACTIVATED: _uiPending.activated = true; break;
                     case WP_TOPLEVEL_STATE_MAXIMIZED: _uiPending.maximized = true; break;
                     case WP_TOPLEVEL_STATE_FULLSCREEN: _uiPending.fullscreen = true; break;
@@ -1248,11 +1304,9 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
         } else if (opcode == WP_TOPLEVEL_EV_WM_CAPABILITIES) {
             // Applies with the configure that follows it.
             _uiPending.minimizeAdvertised = false;
-            const uint32_t *capability;
-            if (args[0].a != NULL)
-                wl_array_for_each(capability, args[0].a)
-                    if (*capability == WP_TOPLEVEL_CAPABILITY_MINIMIZE)
-                        _uiPending.minimizeAdvertised = true;
+            for (size_t i = 0; args[0].a != NULL && i < args[0].a->size / sizeof(uint32_t); i++)
+                if (WaylandArrayWord(args[0].a, i) == WP_TOPLEVEL_CAPABILITY_MINIMIZE)
+                    _uiPending.minimizeAdvertised = true;
             _uiMinimizeAdvertised = _uiPending.minimizeAdvertised;
         }
         break;
@@ -1310,7 +1364,7 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
     [self postToplevelEvent: &event];
     [self applyConfiguredState];
     // What the window drew while it waited for the configure is shown now.
-    if (first && [self withContents: ^(const void *bytes, size_t rowBytes, CGSize size) {}])
+    if (first && [self withContentsFunction: noContentsAction context: NULL])
         [self presentRect: CGRectMake(0, 0, _frame.size.width, _frame.size.height)];
 }
 
@@ -1368,6 +1422,8 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
         [self postStateEvent: kCGSToplevelEventOcclusionChanged state: suspended];
     }
     if (fullscreen != _uiFullscreen) {
+        if (!_uiFullscreenSettling && _uiFullscreenRequested == _uiFullscreen)
+            _uiFullscreenRequested = fullscreen;
         _uiFullscreen = fullscreen;
         [self postStateEvent: kCGSToplevelEventFullscreenChanged state: fullscreen];
     }
@@ -1400,16 +1456,24 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
 }
 
 // The compositor stacks the windows of a client as it likes; the only thing a client knows is the order it activated or
-// asked for them in. Ordering in front of another window, or to the back, cannot be asked for.
+// asked for them in. Ordering in front of all windows is recorded as the newest activation. Ordering next to another
+// window of the process changes the order the process keeps (what -orderedToplevelWindowIDs lists), not the
+// compositor's stacking, which a client cannot set. A sibling that is not an ordered-in window of the UI layer is
+// treated like no sibling.
 - (CGError) orderToplevelAbove: (CGSWindow *) sibling {
-    if (!_ui || sibling != nil)
+    if (!_ui)
         return kCGErrorNotImplemented;
-    [self bumpOrder];
-    return kCGSErrorSuccess;
+    if (sibling == nil || ![sibling isKindOfClass: [CGSWindowWayland class]]) {
+        [self bumpOrder];
+        return kCGSErrorSuccess;
+    }
+    return [_waylandConnection orderToplevel: self nextTo: (CGSWindowWayland *) sibling above: YES];
 }
 
 - (CGError) orderToplevelBelow: (CGSWindow *) sibling {
-    return kCGErrorNotImplemented;
+    if (!_ui || sibling == nil || ![sibling isKindOfClass: [CGSWindowWayland class]])
+        return kCGErrorNotImplemented;
+    return [_waylandConnection orderToplevel: self nextTo: (CGSWindowWayland *) sibling above: NO];
 }
 
 - (CGError) setToplevelHeldBack: (BOOL) heldBack {
@@ -1495,13 +1559,26 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
 - (void) beginFullscreenSettle {
     _uiFullscreenSettling = YES;
     NSUInteger token = ++_uiSettleToken;
+#if __BLOCKS__
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        if (self->_uiSettleToken != token || !self->_uiFullscreenSettling)
-            return;
-        self->_uiFullscreenSettling = NO;
-        [self postStateEvent: kCGSToplevelEventFullscreenSettled state: self->_uiFullscreen];
-        [self presentBackingIfPossible];
+        [self fullscreenSettleExpired: [NSNumber numberWithUnsignedInteger: token]];
     });
+#else
+    [self performSelector: @selector(fullscreenSettleExpired:)
+               withObject: [NSNumber numberWithUnsignedInteger: token]
+               afterDelay: 1.0
+                  inModes: [NSArray arrayWithObject: NSRunLoopCommonModes]];
+#endif
+}
+
+// A second after the change of fullscreen was asked for: the wait for the compositor's answer ends, unless it ended or
+// began again meanwhile.
+- (void) fullscreenSettleExpired: (NSNumber *) token {
+    if (_uiSettleToken != [token unsignedIntegerValue] || !_uiFullscreenSettling)
+        return;
+    _uiFullscreenSettling = NO;
+    [self postStateEvent: kCGSToplevelEventFullscreenSettled state: _uiFullscreen];
+    [self presentBackingIfPossible];
 }
 
 - (BOOL) toplevelFullscreenRequested {
@@ -1539,10 +1616,16 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
     if (_waylandConnection->_activation == NULL || ![self compositorMinimizes])
         return kCGSErrorSuccess;
     _uiMinimized = YES;
+#if __BLOCKS__
     [_waylandConnection performAfterDispatch: ^{
-        if (self->_uiMinimized)
-            [self postStateEvent: kCGSToplevelEventMiniaturized state: YES];
+        [self postMiniaturizedState];
     }];
+#else
+    [_waylandConnection performAfterDispatchTarget: self
+                                            action: @selector(postMiniaturizedState)
+                                            object: nil
+                                             other: nil];
+#endif
     return kCGSErrorSuccess;
 }
 
@@ -1568,10 +1651,27 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
     if (!_uiMinimized)
         return;
     _uiMinimized = NO;
+#if __BLOCKS__
     [_waylandConnection performAfterDispatch: ^{
-        if (!self->_uiMinimized)
-            [self postStateEvent: kCGSToplevelEventDeminiaturized state: NO];
+        [self postDeminiaturizedState];
     }];
+#else
+    [_waylandConnection performAfterDispatchTarget: self
+                                            action: @selector(postDeminiaturizedState)
+                                            object: nil
+                                             other: nil];
+#endif
+}
+
+// The state events of minimizing, once the events are dispatched: only if the state is still the one they report.
+- (void) postMiniaturizedState {
+    if (_uiMinimized)
+        [self postStateEvent: kCGSToplevelEventMiniaturized state: YES];
+}
+
+- (void) postDeminiaturizedState {
+    if (!_uiMinimized)
+        [self postStateEvent: kCGSToplevelEventDeminiaturized state: NO];
 }
 
 #pragma mark - CGSWindow
@@ -1621,9 +1721,13 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
         return kCGErrorNotImplemented;
     }
     if (window != nil) {
-        // Wayland gives a client no say in how its toplevels stack.
-        NSLog(@"CoreGraphics Wayland backend: relative window ordering is not "
-              @"available on Wayland");
+        // Wayland gives a client no say in how its toplevels stack: the caller shows the window instead (the Carbon
+        // Window Manager does, which asks for a place relative to another window whenever it shows one). Said once.
+        static BOOL said;
+        if (!said) {
+            said = YES;
+            NSLog(@"CoreGraphics Wayland backend: relative window ordering is not available on Wayland");
+        }
         return kCGErrorNotImplemented;
     }
 
@@ -1894,69 +1998,76 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
     if (_ui && !_uiConfigured)
         return;
 
-    [self withContents: ^(const void *bytes, size_t rowBytes, CGSize size) {
-        int width = (int) size.width, height = (int) size.height;
-        int stride = width * 4;
-        size_t length = (size_t) stride * (size_t) height;
+    [self withContentsFunction: presentWindowContents context: self];
+}
 
-        int fd = WaylandCreateAnonymousFile(length);
-        if (fd < 0)
-            return;
-        void *data = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        if (data == MAP_FAILED) {
-            close(fd);
-            return;
-        }
-        for (int row = 0; row < height; row++)
-            memcpy((uint8_t *) data + (size_t) row * stride, (const uint8_t *) bytes + row * rowBytes, stride);
-        munmap(data, length);
+// What the window has drawn, put on the compositor: a buffer of the contents is made, attached and committed.
+static void presentWindowContents(const void *bytes, size_t rowBytes, CGSize size, void *context) {
+    [(CGSWindowWayland *) context presentContents: bytes rowBytes: rowBytes size: size];
+}
 
-        union wl_argument poolArgs[3] = {{.o = NULL}, {.h = fd}, {.i = (int32_t) length}};
-        struct wl_proxy *pool = [_waylandConnection createObject: _waylandConnection->_shm
-                                                          opcode: WP_SHM_CREATE_POOL
-                                                       interface: &wl_shm_pool_interface
-                                                       arguments: poolArgs
-                                                            kind: CGSWaylandObjectNone
-                                                          object: nil];
+- (void) presentContents: (const void *) bytes rowBytes: (size_t) rowBytes size: (CGSize) size {
+    int width = (int) size.width, height = (int) size.height;
+    int stride = width * 4;
+    size_t length = (size_t) stride * (size_t) height;
+
+    int fd = WaylandCreateAnonymousFile(length);
+    if (fd < 0)
+        return;
+    void *data = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (data == MAP_FAILED) {
         close(fd);
-        if (pool == NULL)
-            return;
+        return;
+    }
+    for (int row = 0; row < height; row++)
+        memcpy((uint8_t *) data + (size_t) row * stride, (const uint8_t *) bytes + row * rowBytes, stride);
+    munmap(data, length);
 
-        BOOL opaque = !(_styleFlags & kCGSWindowStyleTransparent);
-        union wl_argument bufferArgs[6] = {{.o = NULL}, {.i = 0}, {.i = width}, {.i = height},
-                                           {.i = stride},
-                                           {.u = opaque ? WP_SHM_FORMAT_XRGB8888 : WP_SHM_FORMAT_ARGB8888}};
-        // The window is kept alive until the compositor releases the buffer
-        struct wl_proxy *buffer = [_waylandConnection createObject: pool
-                                                            opcode: WP_SHM_POOL_CREATE_BUFFER
-                                                         interface: &wl_buffer_interface
-                                                         arguments: bufferArgs
-                                                              kind: CGSWaylandObjectBuffer
-                                                            object: [self retain]];
-        WaylandMarshal(pool, WP_SHM_POOL_DESTROY, NULL, WL_MARSHAL_FLAG_DESTROY,
-                       (union wl_argument[1]) {{.o = NULL}});
-        if (buffer == NULL) {
-            [self release];
-            return;
-        }
+    union wl_argument poolArgs[3] = {{.o = NULL}, {.h = fd}, {.i = (int32_t) length}};
+    struct wl_proxy *pool = [_waylandConnection createObject: _waylandConnection->_shm
+                                                      opcode: WP_SHM_CREATE_POOL
+                                                   interface: &wl_shm_pool_interface
+                                                   arguments: poolArgs
+                                                        kind: CGSWaylandObjectNone
+                                                      object: nil];
+    close(fd);
+    if (pool == NULL)
+        return;
 
-        union wl_argument attach[3] = {{.o = (struct wl_object *) buffer}, {.i = 0}, {.i = 0}};
-        WaylandMarshal(_surface, WP_SURFACE_ATTACH, NULL, 0, attach);
-        union wl_argument damage[4] = {{.i = 0}, {.i = 0}, {.i = width}, {.i = height}};
-        WaylandMarshal(_surface, WP_SURFACE_DAMAGE, NULL, 0, damage);
-        // The fifo barrier must be set before the commit that presents the frame.
-        [[_waylandConnection renderManager] beginFrameForSurface: _surface buffer: buffer];
-        union wl_argument none[1] = {{.o = NULL}};
-        WaylandMarshal(_surface, WP_SURFACE_COMMIT, NULL, 0, none);
-        [_waylandConnection flush];
-    }];
+    BOOL opaque = !(_styleFlags & kCGSWindowStyleTransparent);
+    union wl_argument bufferArgs[6] = {{.o = NULL}, {.i = 0}, {.i = width}, {.i = height},
+                                       {.i = stride},
+                                       {.u = opaque ? WP_SHM_FORMAT_XRGB8888 : WP_SHM_FORMAT_ARGB8888}};
+    // The window is kept alive until the compositor releases the buffer
+    struct wl_proxy *buffer = [_waylandConnection createObject: pool
+                                                        opcode: WP_SHM_POOL_CREATE_BUFFER
+                                                     interface: &wl_buffer_interface
+                                                     arguments: bufferArgs
+                                                          kind: CGSWaylandObjectBuffer
+                                                        object: [self retain]];
+    WaylandMarshal(pool, WP_SHM_POOL_DESTROY, NULL, WL_MARSHAL_FLAG_DESTROY,
+                   (union wl_argument[1]) {{.o = NULL}});
+    if (buffer == NULL) {
+        [self release];
+        return;
+    }
+
+    union wl_argument attach[3] = {{.o = (struct wl_object *) buffer}, {.i = 0}, {.i = 0}};
+    WaylandMarshal(_surface, WP_SURFACE_ATTACH, NULL, 0, attach);
+    union wl_argument damage[4] = {{.i = 0}, {.i = 0}, {.i = width}, {.i = height}};
+    WaylandMarshal(_surface, WP_SURFACE_DAMAGE, NULL, 0, damage);
+    // The fifo barrier must be set before the commit that presents the frame.
+    [[_waylandConnection renderManager] beginFrameForSurface: _surface buffer: buffer];
+    union wl_argument none[1] = {{.o = NULL}};
+    WaylandMarshal(_surface, WP_SURFACE_COMMIT, NULL, 0, none);
+    [_waylandConnection flush];
 }
 
 // The window of a program that draws into it is mapped by a blank buffer: white, or transparent for a
 // window with the transparent style
 - (void) _showBlankContentsIfNone {
     // What the window has drawn is shown again, as a window that was ordered out lost its buffer
-    if ([self withContents: ^(const void *bytes, size_t rowBytes, CGSize size) {}]) {
+    if ([self withContentsFunction: noContentsAction context: NULL]) {
         [self presentRect: CGRectMake(0, 0, _frame.size.width, _frame.size.height)];
         return;
     }

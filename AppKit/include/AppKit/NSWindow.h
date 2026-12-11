@@ -50,6 +50,9 @@ enum {
     NSMiniaturizableWindowMask = 0x04,
     NSResizableWindowMask = 0x08,
     NSTexturedBackgroundWindowMask = 0x100,
+    NSUnifiedTitleAndToolbarWindowMask = 0x1000,
+    NSFullScreenWindowMask = 0x4000,
+    NSFullSizeContentViewWindowMask = 0x8000,
 };
 
 // New NSWindowStyleMask constants
@@ -394,6 +397,7 @@ typedef NS_ENUM(NSInteger, NSWindowUserTabbingPreference) {
         NSInteger _fullScreenTransition;
         NSUInteger _fullScreenTransitionGeneration;
         BOOL _fullScreenSized, _fullScreenUpdatePending;
+        NSSize _clampedPlatformFrameSize;
         NSNotificationName _fullScreenNotificationPending; // a constant: not retained
         // The in-window menu strip was hidden for full screen (and comes back when it ends).
         BOOL _menuViewHiddenForFullScreen;
@@ -567,7 +571,7 @@ typedef NS_ENUM(NSInteger, NSWindowUserTabbingPreference) {
 // and has a tabbing identifier of its own or prefers tabs.
 @property(nullable, nonatomic, readonly) NSWindowTabGroup *tabGroup;
 
-@property(nullable, nonatomic, weak) id windowController;
+@property(nullable, nonatomic, weak) __kindof NSWindowController *windowController;
 - (null_unspecified NSArray *) drawers;
 
 @property(nonatomic, readonly) NSInteger windowNumber;
@@ -629,8 +633,10 @@ typedef NS_ENUM(NSInteger, NSWindowUserTabbingPreference) {
 - (NSSize) convertSizeToBacking: (NSSize) size;
 - (NSSize) convertSizeFromBacking: (NSSize) size;
 
+#if __BLOCKS__
 - (void) beginSheet: (NSWindow *) sheet
         completionHandler: (void (^)(NSInteger returnCode)) handler;
+#endif /* __BLOCKS__ */
 - (void) endSheet: (NSWindow *) sheet;
 - (void) endSheet: (NSWindow *) sheet returnCode: (NSInteger) returnCode;
 
@@ -840,6 +846,9 @@ typedef NS_ENUM(NSInteger, NSWindowUserTabbingPreference) {
 - (void) window: (NSWindow *) window didDecodeRestorableState: (NSCoder *) state;
 
 - (null_unspecified CGSubWindow *) _createSubWindowWithFrame: (CGRect) frame;
+// Puts the native subwindows of the views (layer-backed views and OpenGL views) in the order of the views, as the
+// window system would draw the views.
+- (void) _restackSubWindows;
 
 @end
 
@@ -867,8 +876,10 @@ typedef NS_ENUM(NSInteger, NSWindowUserTabbingPreference) {
 @property(readonly, copy) NSArray<__kindof NSWindow *> *sheets;
 // A critical sheet is presented like any other sheet; there is no separate
 // queue for it.
+#if __BLOCKS__
 - (void) beginCriticalSheet: (NSWindow *) sheetWindow
           completionHandler: (void (^_Nullable)(NSModalResponse returnCode)) handler;
+#endif /* __BLOCKS__ */
 
 // The window's own appearance, else the source's, else the application's.
 // Resetting to nil makes the application the source.
@@ -897,10 +908,12 @@ typedef NS_ENUM(NSInteger, NSWindowUserTabbingPreference) {
 // Takes events matching the mask from the event queue in the given mode and
 // passes them to the handler until it sets *stop. When no event arrives for
 // `timeout` seconds the handler is called with a nil event.
+#if __BLOCKS__
 - (void) trackEventsMatchingMask: (NSEventMask) mask
                          timeout: (NSTimeInterval) timeout
                             mode: (NSRunLoopMode) mode
                          handler: (void (^)(NSEvent *_Nullable event, BOOL *stop)) trackingHandler;
+#endif /* __BLOCKS__ */
 
 @end
 

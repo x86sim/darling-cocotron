@@ -125,6 +125,7 @@ static void sendRequest(struct wl_proxy *proxy, uint32_t opcode, uint32_t flags)
         return nil;
     }
     [_cgsWindow setToplevelEventProc: WaylandWindowToplevelEvent info: self];
+    [(CGSWindowWayland *) _cgsWindow setSurfaceCommitObserver: (id<CGSWaylandSurfaceCommitObserver>) self];
 
     [_display windowCreated: self];
     return self;
@@ -139,6 +140,7 @@ static void sendRequest(struct wl_proxy *proxy, uint32_t opcode, uint32_t flags)
     [self invalidate];
     [self destroySurface];
     // CoreGraphics destroys the window system's window, with the surface.
+    [(CGSWindowWayland *) _cgsWindow setSurfaceCommitObserver: nil];
     [_cgsWindow setToplevelEventProc: NULL info: NULL];
     [_inputMethod invalidate];
     [_inputMethod release];
@@ -456,6 +458,46 @@ static void sendRequest(struct wl_proxy *proxy, uint32_t opcode, uint32_t flags)
         below = [child stackMetalSurfacesAbove: below];
     }
 }
+// Drain any subwindow whose off-thread swap left a pending flush or unset viewport crop
+// before committing the parent surface, then re-arm trailing unsets afterward.
+- (NSArray *) preparePendingSubwindowsFlushingStackIfNeeded: (BOOL) restack {
+    NSMutableArray *pendingUnsets = nil;
+    BOOL anyFlushed = NO;
+    for (NSValue *value in [[_subwindows copy] autorelease]) {
+        WaylandSubWindow *child = [value pointerValue];
+        BOOL childNeedsUnset = NO;
+        if ([child flushPendingBeforeParentCommitNeedTrailingUnset: &childNeedsUnset]) {
+            anyFlushed = YES;
+            if (childNeedsUnset) {
+                if (!pendingUnsets)
+                    pendingUnsets = [NSMutableArray array];
+                [pendingUnsets addObject: child];
+            }
+        }
+    }
+    if (restack && anyFlushed)
+        [self stackSubwindows];
+    return pendingUnsets;
+}
+- (void) completeSubwindowsAfterParentCommit: (NSArray *) pendingUnsets {
+    for (WaylandSubWindow *child in pendingUnsets)
+        [child completeAfterParentCommit: YES];
+}
+- (id) willCommitParentSurface {
+    return [self preparePendingSubwindowsFlushingStackIfNeeded: YES];
+}
+- (void) didCommitParentSurface: (id) token {
+    [self completeSubwindowsAfterParentCommit: (NSArray *) token];
+}
+- (void) commitParentSurface: (struct wl_proxy *) parentSurface {
+    if (!parentSurface)
+        return;
+    NSArray *pendingUnsets = [self preparePendingSubwindowsFlushingStackIfNeeded: NO];
+    [self stackSubwindows];
+    union wl_argument none[] = {{.o = NULL}};
+    WaylandMarshal(parentSurface, WP_SURFACE_COMMIT, NULL, 0, none);
+    [self completeSubwindowsAfterParentCommit: pendingUnsets];
+}
 - (void) updateSubwindows {
     for (NSValue *value in _subwindows)
         [(WaylandSubWindow *) [value pointerValue] updateGeometry];
@@ -465,12 +507,14 @@ static void sendRequest(struct wl_proxy *proxy, uint32_t opcode, uint32_t flags)
     _subwindowRedrawNeeded = YES;
     if (_subwindowRedrawPending) return;
     _subwindowRedrawPending = YES;
-    [_display performAfterDispatch: ^{
-        self->_subwindowRedrawPending = NO;
-        if (!self->_mapped || self->_invalidated || !self->_delegate) return;
-        self->_subwindowRedrawNeeded = NO;
-        [self->_delegate display];
-    }];
+    [_display performAfterDispatchTarget: self action: @selector(subwindowRedrawDeferred) object: nil other: nil];
+}
+
+- (void) subwindowRedrawDeferred {
+    _subwindowRedrawPending = NO;
+    if (!_mapped || _invalidated || !_delegate) return;
+    _subwindowRedrawNeeded = NO;
+    [_delegate display];
 }
 
 - (BOOL) isMapped {
@@ -799,12 +843,7 @@ static void sendRequest(struct wl_proxy *proxy, uint32_t opcode, uint32_t flags)
     BOOL wasActivated = _activated;
     _activated = NO;
     if (wasActivated) {
-        [_display performAfterDispatch: ^{
-            NSWindow *delegate = self->_delegate;
-            if (self->_invalidated || self->_activated || delegate == nil || ![delegate _isActive])
-                return;
-            [delegate platformWindowDeactivated: self checkForAppDeactivation: NO];
-        }];
+        [_display performAfterDispatchTarget: self action: @selector(deactivationDeferred) object: nil other: nil];
     }
     // The tracker survives hiding: _frame keeps the fullscreen size, so the size
     // from before fullscreen would be lost if the next map saved it again.
@@ -844,10 +883,19 @@ static void sendRequest(struct wl_proxy *proxy, uint32_t opcode, uint32_t flags)
     _shouldBeMapped = NO;
     _keyRequested = NO;
     [self syncHeldBack];
-    [_display performAfterRunLoopPass: ^{
-        if (self->_unmapPending)
-            [self unmap];
-    }];
+    [_display performAfterRunLoopPassTarget: self action: @selector(unmapIfPending) object: nil other: nil];
+}
+
+- (void) deactivationDeferred {
+    NSWindow *delegate = _delegate;
+    if (_invalidated || _activated || delegate == nil || ![delegate _isActive])
+        return;
+    [delegate platformWindowDeactivated: self checkForAppDeactivation: NO];
+}
+
+- (void) unmapIfPending {
+    if (_unmapPending)
+        [self unmap];
 }
 
 - (void) sheetOrderFrontFromFrame: (NSRect) frame
@@ -861,13 +909,21 @@ static void sendRequest(struct wl_proxy *proxy, uint32_t opcode, uint32_t flags)
     [self unmap];
 }
 
-// Clients can't restack or focus toplevels; the compositor decides.
+// Clients can't restack or focus toplevels; the compositor decides the stacking. Ordering next to another window of
+// the application is kept in the order the process knows of its windows (-[NSApplication orderedWindows] and
+// +[NSWindow windowNumbersWithOptions:] list that order), as on the other backends.
 - (void) placeAboveWindow: (NSInteger) otherNumber {
     [self ensureMapped];
+    WaylandWindow *other = otherNumber != 0 ? (WaylandWindow *) [WaylandWindow windowWithWindowNumber: otherNumber] : nil;
+    if ([other isKindOfClass: [WaylandWindow class]] && other != self)
+        [_cgsWindow orderToplevelAbove: other->_cgsWindow];
 }
 
 - (void) placeBelowWindow: (NSInteger) otherNumber {
     [self ensureMapped];
+    WaylandWindow *other = otherNumber != 0 ? (WaylandWindow *) [WaylandWindow windowWithWindowNumber: otherNumber] : nil;
+    if ([other isKindOfClass: [WaylandWindow class]] && other != self)
+        [_cgsWindow orderToplevelBelow: other->_cgsWindow];
 }
 
 // Reports to the NSWindow that this window is the compositor's focus (or the key window of a window
@@ -891,15 +947,17 @@ static void sendRequest(struct wl_proxy *proxy, uint32_t opcode, uint32_t flags)
     // it, is reported as activated now.
     if (!_fullyTransparent && !_activated)
         return;
-    [_display performAfterDispatch: ^{
-        NSWindow *delegate = self->_delegate;
-        if (self->_invalidated || delegate == nil || [delegate isKeyWindow])
-            return;
-        if (!self->_fullyTransparent && !self->_activated)
-            return;
-        [self->_display windowActivated: self];
-        [self reportActivationDisplayingIfNeeded: NO];
-    }];
+    [_display performAfterDispatchTarget: self action: @selector(activationDeferred) object: nil other: nil];
+}
+
+- (void) activationDeferred {
+    NSWindow *delegate = _delegate;
+    if (_invalidated || delegate == nil || [delegate isKeyWindow])
+        return;
+    if (!_fullyTransparent && !_activated)
+        return;
+    [_display windowActivated: self];
+    [self reportActivationDisplayingIfNeeded: NO];
 }
 
 - (void) makeMain {
@@ -1062,11 +1120,15 @@ static void sendRequest(struct wl_proxy *proxy, uint32_t opcode, uint32_t flags)
     if (_toplevel == NULL)
         return;
     _fullscreenRecheckPending = YES;
-    NSUInteger generation = _surfaceGeneration;
-    [_display performAfterDispatch: ^{
-        if (self->_surfaceGeneration == generation)
-            [self recheckFullscreen];
-    }];
+    [_display performAfterDispatchTarget: self
+                                  action: @selector(recheckFullscreenIfGeneration:)
+                                  object: [NSNumber numberWithUnsignedInteger: _surfaceGeneration]
+                                   other: nil];
+}
+
+- (void) recheckFullscreenIfGeneration: (NSNumber *) generation {
+    if (_surfaceGeneration == [generation unsignedIntegerValue])
+        [self recheckFullscreen];
 }
 
 // A configure that is still queued carries the size the compositor chose for
@@ -1278,7 +1340,9 @@ static int32_t WaylandToplevelLimit(CGFloat limit, CGFloat decoration) {
     CGFloat decorationHeight = _clientDecorated ? 2 * WaylandBorder + WaylandTitleHeight : 0;
     union wl_argument min[2] = {{.i = 0}, {.i = 0}};
     union wl_argument max[2] = {{.i = 0}, {.i = 0}};
-    if (!(_styleMask & NSWindowStyleMaskResizable)) {
+    if (_styleMask & NSWindowStyleMaskFullScreen) {
+        // Compositor chooses the fullscreen size; keep windowed limits out of xdg_toplevel.
+    } else if (!(_styleMask & NSWindowStyleMaskResizable)) {
         min[0].i = max[0].i = (int32_t) _frame.size.width + (int32_t) decorationWidth;
         min[1].i = max[1].i = (int32_t) _frame.size.height + (int32_t) decorationHeight;
     } else if ([_delegate respondsToSelector: @selector(_minFrameSize)]) {
@@ -1374,12 +1438,7 @@ static int32_t WaylandToplevelLimit(CGFloat limit, CGFloat decoration) {
         _refusedAgainst = _frame.size;
         frame.size = _frame.size;
         sized = NO;
-        [_display performAfterRunLoopPass: ^{
-          // Nothing to tell the window when it already has the size it was given back.
-          NSWindow *delegate = self->_delegate;
-          if (delegate != nil && !NSEqualSizes([delegate frame].size, self->_frame.size))
-              [delegate platformWindow: self frameChanged: self->_frame didSize: YES];
-        }];
+        [_display performAfterRunLoopPassTarget: self action: @selector(sizeGivenBackDeferred) object: nil other: nil];
     }
     [self invalidateContextWithNewSize: frame.size];
     _frame = frame;
@@ -1484,40 +1543,49 @@ static int32_t WaylandToplevelLimit(CGFloat limit, CGFloat decoration) {
     [self scheduleScaleUpdate];
 }
 
+- (void) sizeGivenBackDeferred {
+    // Nothing to tell the window when it already has the size it was given back.
+    NSWindow *delegate = _delegate;
+    if (delegate != nil && !NSEqualSizes([delegate frame].size, _frame.size))
+        [delegate platformWindow: self frameChanged: _frame didSize: YES];
+}
+
 - (void) scheduleScaleUpdate {
     if (_scaleUpdatePending)
         return;
     _scaleUpdatePending = YES;
-    [_display performAfterDispatch: ^{
-        self->_scaleUpdatePending = NO;
-        if (!self->_mapped || self->_delegate == nil)
-            return;
-        int32_t scale = 1;
-        if (self->_display->_compositorVersion >= 3)
-            for (NSValue *output in self->_surfaceOutputs)
-                scale = MAX(scale, [self->_display scaleForOutput: [output pointerValue]]);
-        uint32_t preferred = [self->_cgsWindow toplevelPreferredScale120];
-        uint32_t render = preferred != 0
-            ? WaylandIntegralScale120(preferred) : (uint32_t)MIN((uint64_t)scale * 120, UINT32_MAX);
-        if (scale == self->_bufferScale && render == self->_renderScale120) return;
-        CGFloat oldScale = self->_renderScale120 / 120.0;
-        self->_bufferScale = scale;
-        self->_renderScale120 = render;
-        [self updateSubwindows];
-        [self->_context release];
-        self->_context = nil;
-        [self->_cgsWindow discardPresentedBacking];
-        [self->_delegate platformWindowDidInvalidateCGContext: self];
-        // The window and its views learn of the new scale before they redraw.
-        if ([self->_delegate respondsToSelector: @selector(platformWindow:didChangeBackingScaleFrom:)])
-            [self->_delegate platformWindow: self didChangeBackingScaleFrom: oldScale];
-        [self->_delegate platformWindowExposed: self
-                                      inRect: NSMakeRect(0, 0, self->_frame.size.width,
-                                                         self->_frame.size.height)];
-        // Expose only posts a notification in Cocotron. A new backing surface
-        // needs a full redraw, even when no view has invalidated its contents.
-        [self->_delegate display];
-    }];
+    [_display performAfterDispatchTarget: self action: @selector(scaleUpdateDeferred) object: nil other: nil];
+}
+
+- (void) scaleUpdateDeferred {
+    _scaleUpdatePending = NO;
+    if (!_mapped || _delegate == nil)
+        return;
+    int32_t scale = 1;
+    if (_display->_compositorVersion >= 3)
+        for (NSValue *output in _surfaceOutputs)
+            scale = MAX(scale, [_display scaleForOutput: [output pointerValue]]);
+    uint32_t preferred = [_cgsWindow toplevelPreferredScale120];
+    uint32_t render = preferred != 0
+        ? WaylandIntegralScale120(preferred) : (uint32_t)MIN((uint64_t)scale * 120, UINT32_MAX);
+    if (scale == _bufferScale && render == _renderScale120) return;
+    CGFloat oldScale = _renderScale120 / 120.0;
+    _bufferScale = scale;
+    _renderScale120 = render;
+    [self updateSubwindows];
+    [_context release];
+    _context = nil;
+    [_cgsWindow discardPresentedBacking];
+    [_delegate platformWindowDidInvalidateCGContext: self];
+    // The window and its views learn of the new scale before they redraw.
+    if ([_delegate respondsToSelector: @selector(platformWindow:didChangeBackingScaleFrom:)])
+        [_delegate platformWindow: self didChangeBackingScaleFrom: oldScale];
+    [_delegate platformWindowExposed: self
+                                  inRect: NSMakeRect(0, 0, _frame.size.width,
+                                                     _frame.size.height)];
+    // Expose only posts a notification in Cocotron. A new backing surface
+    // needs a full redraw, even when no view has invalidated its contents.
+    [_delegate display];
 }
 
 - (O2Context *) createCGContextIfNeeded {
@@ -1589,8 +1657,9 @@ static int32_t WaylandToplevelLimit(CGFloat limit, CGFloat decoration) {
             [[NSBezierPath bezierPathWithOvalInRect: NSMakeRect(7 + i * 20, h + 8, 12, 12)] fill];
         }
         [_title drawInRect: NSMakeRect(76, h + 6, MAX(0, w - 90), 18)
-           withAttributes: @{NSFontAttributeName: [NSFont systemFontOfSize: 12],
-                             NSForegroundColorAttributeName: [NSColor blackColor]}];
+           withAttributes: [NSDictionary dictionaryWithObjectsAndKeys: [NSFont systemFontOfSize: 12],
+                                                                       NSFontAttributeName, [NSColor blackColor],
+                                                                       NSForegroundColorAttributeName, nil]];
     } @finally {
         O2ContextRestoreGState(_context);
         [NSGraphicsContext restoreGraphicsState];
@@ -1693,13 +1762,7 @@ static void WaylandWindowToplevelEvent(CGSWindow *window, const CGSToplevelEvent
         break;
     case kCGSToplevelEventOcclusionChanged:
         // Whether the compositor still repaints the window: what depends on it follows.
-        [_display performAfterDispatch: ^{
-          if (self->_invalidated)
-              return;
-          [self updateIdleInhibitor];
-          if ([self->_delegate respondsToSelector: @selector(platformWindowOcclusionChanged:)])
-              [self->_delegate platformWindowOcclusionChanged: self];
-        }];
+        [_display performAfterDispatchTarget: self action: @selector(occlusionChangedDeferred) object: nil other: nil];
         break;
     case kCGSToplevelEventMiniaturized:
         if (!_invalidated)
@@ -1801,24 +1864,42 @@ static void WaylandWindowToplevelEvent(CGSWindow *window, const CGSToplevelEvent
     NSUInteger generation = _surfaceGeneration;
     if (_layerSurface != NULL) {
         // The bar is not a window the user closed, so it is only hidden.
-        [_display performAfterDispatch: ^{
-            if (!self->_mapped || self->_surfaceGeneration != generation)
-                return;
-            [self unmap];
-            [self->_delegate orderOut: nil];
-        }];
+        [_display performAfterDispatchTarget: self
+                                      action: @selector(layerDismissedDeferred:)
+                                      object: [NSNumber numberWithUnsignedInteger: generation]
+                                       other: nil];
     } else if (_popup != NULL) {
         BOOL tooltip = [self isTooltip];
-        [_display performAfterDispatch: ^{
-            if (!self->_mapped || self->_surfaceGeneration != generation)
-                return;
-            // Dismissing a tool tip must not cancel menu tracking.
-            if (tooltip || self->_genericPopup)
-                [self unmap];
-            else
-                [self->_display cancelPopupMenus];
-        }];
+        [_display performAfterDispatchTarget: self
+                                      action: @selector(popupDismissedDeferred:tooltip:)
+                                      object: [NSNumber numberWithUnsignedInteger: generation]
+                                       other: [NSNumber numberWithBool: tooltip]];
     }
+}
+
+- (void) layerDismissedDeferred: (NSNumber *) generation {
+    if (!_mapped || _surfaceGeneration != [generation unsignedIntegerValue])
+        return;
+    [self unmap];
+    [_delegate orderOut: nil];
+}
+
+- (void) popupDismissedDeferred: (NSNumber *) generation tooltip: (NSNumber *) tooltip {
+    if (!_mapped || _surfaceGeneration != [generation unsignedIntegerValue])
+        return;
+    // Dismissing a tool tip must not cancel menu tracking.
+    if ([tooltip boolValue] || _genericPopup)
+        [self unmap];
+    else
+        [_display cancelPopupMenus];
+}
+
+- (void) occlusionChangedDeferred {
+    if (_invalidated)
+        return;
+    [self updateIdleInhibitor];
+    if ([_delegate respondsToSelector: @selector(platformWindowOcclusionChanged:)])
+        [_delegate platformWindowOcclusionChanged: self];
 }
 
 // The window system window follows the frame of this one (a pop-up is placed relative to its parent's, a menu bar sized
@@ -1831,13 +1912,17 @@ static void WaylandWindowToplevelEvent(CGSWindow *window, const CGSToplevelEvent
     if (_configureUpdatePending)
         return;
     _configureUpdatePending = YES;
-    NSUInteger generation = _surfaceGeneration;
-    [_display performAfterDispatch: ^{
-        if (!self->_mapped || self->_surfaceGeneration != generation)
-            return;
-        self->_configureUpdatePending = NO;
-        [self applyConfigure];
-    }];
+    [_display performAfterDispatchTarget: self
+                                  action: @selector(configureUpdateDeferred:)
+                                  object: [NSNumber numberWithUnsignedInteger: _surfaceGeneration]
+                                   other: nil];
+}
+
+- (void) configureUpdateDeferred: (NSNumber *) generation {
+    if (!_mapped || _surfaceGeneration != [generation unsignedIntegerValue])
+        return;
+    _configureUpdatePending = NO;
+    [self applyConfigure];
 }
 
 - (void) applyConfigure {
@@ -1845,8 +1930,8 @@ static void WaylandWindowToplevelEvent(CGSWindow *window, const CGSToplevelEvent
     BOOL clientDecorated = [self wantsClientDecoration];
     BOOL decorationChanged = clientDecorated != _clientDecorated;
     _clientDecorated = clientDecorated;
-    if (decorationChanged && _configured && !_pendingMaximized && !_pendingFullscreen && !_pendingTiled &&
-        !_pendingResizing && _popupParent == nil) {
+    if (decorationChanged && _configured && !_pendingMaximized && !_pendingFullscreen &&
+        !_fullscreenTracker.active && !_pendingTiled && !_pendingResizing && _popupParent == nil) {
         // The frame keeps its size: the surface gets or loses the client-side frame around it.
         _pendingWidth = (int32_t) ceil(_frame.size.width) + (clientDecorated ? 2 * WaylandBorder : 0);
         _pendingHeight = (int32_t) ceil(_frame.size.height) + (clientDecorated ? 2 * WaylandBorder + WaylandTitleHeight : 0);
@@ -1873,7 +1958,7 @@ static void WaylandWindowToplevelEvent(CGSWindow *window, const CGSToplevelEvent
     // size). A compositor may still configure another one, for instance after the work area changed when a
     // layer-shell bar appeared; xdg-shell lets the client choose the surface size, and following the compositor
     // here would draw a window of the new size around content that stays the old size, leaving an unpainted strip.
-    if (_popupParent == nil && !_pendingFullscreen && !_pendingMaximized &&
+    if (_popupParent == nil && !_pendingFullscreen && !leavingFullscreen && !_pendingMaximized &&
         !(_styleMask & NSWindowStyleMaskResizable) && _frame.size.width > 0 && _frame.size.height > 0)
     {
         width = WaylandFullscreenRound(_frame.size.width);
@@ -1882,9 +1967,10 @@ static void WaylandWindowToplevelEvent(CGSWindow *window, const CGSToplevelEvent
     BOOL firstConfigure = !_configured;
     _configured = YES;
     if (firstConfigure) {
-        [_display performAfterDispatch: ^{
-          [self->_display mapPopupsWaitingForParent];
-        }];
+        [_display performAfterDispatchTarget: _display
+                                      action: @selector(mapPopupsWaitingForParent)
+                                      object: nil
+                                       other: nil];
     }
 
     // Tell the delegate when the compositor's fullscreen state changes.
@@ -1936,6 +2022,8 @@ static void WaylandWindowToplevelEvent(CGSWindow *window, const CGSToplevelEvent
         _appSizeUncommitted = NO;
         [self syncCGFrame];
         sized = YES;
+        if (!(_styleMask & NSWindowStyleMaskResizable) || decorationChanged)
+            [self updateSizeLimits];
     }
 
     // A fullscreen window is the screen's frame; the compositor places it, a client has no position of its own.
@@ -1953,11 +2041,10 @@ static void WaylandWindowToplevelEvent(CGSWindow *window, const CGSToplevelEvent
     [self recheckFullscreen];
 
     if (fullscreenChanged) {
-        BOOL fullscreen = _fullscreenReported;
-        [_display performAfterDispatch: ^{
-          if ([self->_delegate respondsToSelector: @selector(platformWindow:didChangeFullScreen:)])
-              [self->_delegate platformWindow: self didChangeFullScreen: fullscreen];
-        }];
+        [_display performAfterDispatchTarget: self
+                                      action: @selector(fullScreenChangedDeferred:)
+                                      object: [NSNumber numberWithBool: _fullscreenReported]
+                                       other: nil];
     }
 
     [(CGSWindowWayland *) _cgsWindow setToplevelContentOffset: NSPointToCGPoint([self contentOffset])];
@@ -1977,46 +2064,66 @@ static void WaylandWindowToplevelEvent(CGSWindow *window, const CGSToplevelEvent
         BOOL reportsActivation = activationChanged && activated;
         if (reportsActivation)
             _pendingActivationReports++;
-        [_display performAfterDispatch: ^{
-          if (reportsActivation && self->_pendingActivationReports > 0)
-              self->_pendingActivationReports--;
-          NSWindow *delegate = self->_delegate;
-          if (delegate == nil)
-              return;
-          if (sized || moved)
-              [delegate platformWindow: self
-                          frameChanged: self->_frame
-                               didSize: sized];
-          if (firstConfigure || sized)
-              [delegate platformWindowExposed: self
-                                       inRect: NSMakeRect(0, 0,
-                                                          self->_frame.size.width,
-                                                          self->_frame.size.height)];
-          if (firstConfigure || sized || decorationChanged)
-              [delegate display];
-          else if (activationChanged)
-              [self flushBuffer];
-          if (activationChanged && activated) {
-              [self->_display windowActivated: self];
-              if ([delegate attachedSheet] != nil)
-                  [[delegate attachedSheet] makeKeyAndOrderFront: delegate];
-              else
-                  [self reportActivationDisplayingIfNeeded: YES];
-          } else if (activationChanged) {
-              [delegate platformWindowDeactivated: self
-                          checkForAppDeactivation: NO];
-              [self->_display applicationFocusMayHaveLeft];
-          }
-        }];
+        [_display performAfterDispatchTarget: self
+                                      action: @selector(configureReportDeferred:)
+                                      object: [NSNumber numberWithUnsignedInteger: (firstConfigure ? 1 : 0) | (sized ? 2 : 0) |
+                                                      (moved ? 4 : 0) | (activationChanged ? 8 : 0) |
+                                                      (decorationChanged ? 16 : 0) | (reportsActivation ? 32 : 0) |
+                                                      (activated ? 64 : 0)]
+                                       other: nil];
     }
 
     // The window system window may show the backing again: the size the compositor chose is applied.
     [_cgsWindow toplevelConfigureApplied];
 }
 
+// What -applyConfigure tells the window and the delegate once the events are dispatched. `flags` holds the
+// conditions that were known there: first configure 1, sized 2, moved 4, activation changed 8, decoration changed 16,
+// reports activation 32, activated 64.
+- (void) configureReportDeferred: (NSNumber *) flags {
+    NSUInteger mask = [flags unsignedIntegerValue];
+    BOOL firstConfigure = (mask & 1) != 0, sized = (mask & 2) != 0, moved = (mask & 4) != 0;
+    BOOL activationChanged = (mask & 8) != 0, decorationChanged = (mask & 16) != 0;
+    BOOL reportsActivation = (mask & 32) != 0, activated = (mask & 64) != 0;
+    if (reportsActivation && _pendingActivationReports > 0)
+        _pendingActivationReports--;
+    NSWindow *delegate = _delegate;
+    if (delegate == nil)
+        return;
+    if (sized || moved)
+        [delegate platformWindow: self
+                    frameChanged: _frame
+                         didSize: sized];
+    if (firstConfigure || sized)
+        [delegate platformWindowExposed: self
+                                 inRect: NSMakeRect(0, 0,
+                                                    _frame.size.width,
+                                                    _frame.size.height)];
+    if (firstConfigure || sized || decorationChanged)
+        [delegate display];
+    else if (activationChanged)
+        [self flushBuffer];
+    if (activationChanged && activated) {
+        [_display windowActivated: self];
+        if ([delegate attachedSheet] != nil)
+            [[delegate attachedSheet] makeKeyAndOrderFront: delegate];
+        else
+            [self reportActivationDisplayingIfNeeded: YES];
+    } else if (activationChanged) {
+        [delegate platformWindowDeactivated: self
+                    checkForAppDeactivation: NO];
+        [_display applicationFocusMayHaveLeft];
+    }
+}
+
 // Whether the compositor currently holds the window fullscreen.
 - (BOOL) isFullScreen {
     return _mapped && [_cgsWindow toplevelIsFullscreen];
+}
+
+- (void) fullScreenChangedDeferred: (NSNumber *) fullscreen {
+    if ([_delegate respondsToSelector: @selector(platformWindow:didChangeFullScreen:)])
+        [_delegate platformWindow: self didChangeFullScreen: [fullscreen boolValue]];
 }
 
 - (void) closeRequested {
@@ -2029,10 +2136,8 @@ static void WaylandWindowToplevelEvent(CGSWindow *window, const CGSToplevelEvent
                      target: _delegate
                    argument: self
                       order: 0
-                      modes: @[
-                          NSDefaultRunLoopMode, NSModalPanelRunLoopMode,
-                          NSEventTrackingRunLoopMode
-                      ]];
+                      modes: [NSArray arrayWithObjects: NSDefaultRunLoopMode, NSModalPanelRunLoopMode,
+                                                        NSEventTrackingRunLoopMode, nil]];
 }
 
 @end
