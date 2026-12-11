@@ -2673,13 +2673,33 @@ typedef NS_ENUM(NSInteger, NSTextViewKillKind) {
         }
     } else {
         // Use the font at the selection point and check if the selection is
-        // using any other font
-        NSRange effectiveRange;
-        NSFont *font = [NS_EXTRA(NSTextView, self)->_textStorage attribute: NSFontAttributeName
-                                       atIndex: selectedRange.location
-                                effectiveRange: &effectiveRange];
-        BOOL isMultiple =
-                NSMaxRange(effectiveRange) < NSMaxRange(selectedRange);
+        // using any other font. Runs that only differ in other attributes
+        // (underline, colour, ...) are not another font, and a run without a
+        // font attribute uses the view's font.
+        NSTextStorage *storage = NS_EXTRA(NSTextView, self)->_textStorage;
+        NSFont *defaultFont = [self font] ?: [NSFont userFontOfSize: 0];
+        NSRange effectiveRange = NSMakeRange(0, 0);
+        NSFont *font = [storage attribute: NSFontAttributeName
+                                  atIndex: selectedRange.location
+                    longestEffectiveRange: &effectiveRange
+                                  inRange: selectedRange];
+        if (font == nil)
+            font = defaultFont;
+        BOOL isMultiple = NO;
+        NSUInteger position = NSMaxRange(effectiveRange);
+        while (isMultiple == NO && position < NSMaxRange(selectedRange)) {
+            NSFont *other = [storage attribute: NSFontAttributeName
+                                       atIndex: position
+                         longestEffectiveRange: &effectiveRange
+                                       inRange: selectedRange];
+            if (other == nil)
+                other = defaultFont;
+            if (other != font && [other isEqual: font] == NO)
+                isMultiple = YES;
+            if (effectiveRange.length == 0)
+                break;
+            position = NSMaxRange(effectiveRange);
+        }
         if (font) {
             [[NSFontManager sharedFontManager] setSelectedFont: font
                                                     isMultiple: isMultiple];
@@ -2975,13 +2995,25 @@ typedef NS_ENUM(NSInteger, NSTextViewKillKind) {
     [self setSelectedRange: NSMakeRange(range.location + [astring length], 0)];
 }
 
+// A text view that is editable is also selectable, and one that is not selectable is not editable, the coupling NSCell
+// has (as its reference says). The last setter wins its own side, so -setEditable:YES makes the view selectable,
+// -setSelectable:NO makes it not editable, and -setEditable:NO and -setSelectable:YES leave the other flag alone.
+// Evidence: black-box observation on macOS 26.1 (tier 2, Mac probe P32 section 1): [setEditable:YES, setSelectable:NO]
+// reads back editable 0 selectable 0, [setSelectable:NO, setEditable:YES] reads back 1 1, and with editable 0
+// selectable 1 either order keeps 0 1. Test: appkit-textview-editable-selectable
 - (void) setEditable: (BOOL) flag {
     NS_EXTRA(NSTextView, self)->_isEditable = flag;
+    if (flag)
+        NS_EXTRA(NSTextView, self)->_isSelectable = YES;
     [self updateDragTypeRegistration];
 }
 
 - (void) setSelectable: (BOOL) flag {
     NS_EXTRA(NSTextView, self)->_isSelectable = flag;
+    if (!flag) {
+        NS_EXTRA(NSTextView, self)->_isEditable = NO;
+        [self updateDragTypeRegistration];
+    }
 }
 
 - (void) setRichText: (BOOL) flag {
@@ -3187,59 +3219,84 @@ typedef NS_ENUM(NSInteger, NSTextViewKillKind) {
     [self scrollRectToVisible: rect];
 }
 
+// A change of the font in a plain view applies to the whole text and goes
+// through the delegate like any edit; a view that cannot be edited, or has no
+// editable range, changes nothing (macOS 10.14.4 and 26.7.3). The font
+// manager's own selected font is not touched here: it converts that itself.
+// Test: tests/appkit-fontmanager-changefont-size.m
 - (void) changeFont: sender {
+    NSRange range = [self rangeForUserCharacterAttributeChange];
+    if (range.location == NSNotFound) {
+        return;
+    }
+
     if (![self isRichText]) {
-        NSFont *font = [sender convertFont: [self font]];
-        [self setFont: font];
-    } else {
-        NSRange range = [self rangeForUserCharacterAttributeChange];
-
-        if (range.location == NSNotFound) {
-            // Nothing to do
-            return;
-        }
-
-        // A caret has no text to change: only the typing attributes below.
-        if (range.length > 0) {
-            if (![self shouldChangeTextInRange: range replacementString: nil]) {
-                return;
-            }
-
-            // Convert before editing, so that nothing is recorded for undo or reported when no run converts.
-            NSMutableArray *changes = [NSMutableArray array];
-            [NS_EXTRA(NSTextView, self)->_textStorage
-                    enumerateAttribute: NSFontAttributeName
-                               inRange: range
-                               options: 0
-                            usingBlock: ^(id value, NSRange runRange, BOOL *stop) {
-                                NSFont *font = [sender convertFont: value];
-                                if (font) {
-                                    [changes addObject: @[ [NSValue valueWithRange: runRange], font ]];
-                                }
-                            }];
-
-            if ([changes count] > 0) {
-                // One undo step for the whole change.
-                [self _registerAttributesUndoForRange: range];
-                [NS_EXTRA(NSTextView, self)->_textStorage beginEditing];
-                for (NSArray *change in changes) {
-                    [NS_EXTRA(NSTextView, self)->_textStorage
-                            addAttribute: NSFontAttributeName
-                                   value: change[1]
-                                   range: [change[0] rangeValue]];
-                }
-                [NS_EXTRA(NSTextView, self)->_textStorage endEditing];
-
+        NSFont *oldFont = [self font] ?: [NSFont userFontOfSize: 0];
+        NSFont *font = [sender convertFont: oldFont];
+        if (font != nil && ![font isEqual: oldFont]) {
+            if (range.length == 0) {
+                [self setFont: font];
+            } else if ([self shouldChangeTextInRange: range replacementString: nil]) {
+                [self setFont: font];
                 [self didChangeText];
             }
         }
+        return;
     }
-    NSFont *font = [[self typingAttributes] objectForKey: NSFontAttributeName];
-    if (font) {
-        font = [sender convertFont: font];
-        if (font) {
+
+    NSFont *defaultFont = [self font] ?: [NSFont userFontOfSize: 0];
+
+    // A caret has no text to change: only the typing attributes below.
+    if (range.length > 0) {
+        if (![self shouldChangeTextInRange: range replacementString: nil]) {
+            return;
+        }
+
+        // Convert before editing, so that nothing is recorded for undo or reported when no run converts.
+        NSMutableArray *changes = [NSMutableArray array];
+        NSTextStorage *storage = NS_EXTRA(NSTextView, self)->_textStorage;
+        for (NSUInteger location = range.location; location < NSMaxRange(range);) {
+            NSRange runRange;
+            id value = [storage attribute: NSFontAttributeName
+                                  atIndex: location
+                    longestEffectiveRange: &runRange
+                                  inRange: range];
+            NSFont *oldFont = value ?: defaultFont;
+            NSFont *font = [sender convertFont: oldFont];
+            if (font != nil && ![font isEqual: oldFont]) {
+                [changes addObject: [NSArray arrayWithObjects: [NSValue valueWithRange: runRange], font, nil]];
+            }
+            if (runRange.length == 0)
+                break;
+            location = NSMaxRange(runRange);
+        }
+
+        if ([changes count] > 0) {
+            // One undo step for the whole change.
+            [self _registerAttributesUndoForRange: range];
+            [NS_EXTRA(NSTextView, self)->_textStorage beginEditing];
+            for (NSArray *change in changes) {
+                [NS_EXTRA(NSTextView, self)->_textStorage
+                        addAttribute: NSFontAttributeName
+                               value: [change objectAtIndex: 1]
+                               range: [[change objectAtIndex: 0] rangeValue]];
+            }
+            [NS_EXTRA(NSTextView, self)->_textStorage endEditing];
+
+            [self didChangeText];
+        } else {
+            return;
+        }
+    }
+
+    NSFont *typingFont = [[self typingAttributes] objectForKey: NSFontAttributeName] ?: defaultFont;
+    if (typingFont) {
+        NSFont *font = [sender convertFont: typingFont];
+        if (font != nil && ![font isEqual: typingFont]) {
             NSMutableDictionary *attributes =
                     [[[self typingAttributes] mutableCopy] autorelease];
+            if (attributes == nil)
+                attributes = [NSMutableDictionary dictionary];
             [attributes setObject: font forKey: NSFontAttributeName];
             [self setTypingAttributes: attributes];
         }
@@ -3948,36 +4005,44 @@ typedef NS_ENUM(NSInteger, NSTextViewKillKind) {
     return [super undoManager];
 }
 
-- (BOOL) validateMenuItem: (NSMenuItem *) item {
-    if ([item action] == @selector(cut:))
+- (BOOL) validateUserInterfaceItem: (id<NSValidatedUserInterfaceItem>) item {
+    // A nil item or one without an action is valid, as on macOS 10.14.4 and
+    // 26.7.3 (it falls through to the default answer, YES).
+    // Test: tests/appkit-textview-validate-ui-item.m
+    SEL action = [item action];
+    if (action == @selector(cut:))
         return NS_EXTRA(NSTextView, self)->_isEditable && [self selectedRange].length > 0;
-    else if ([item action] == @selector(copy:))
+    else if (action == @selector(copy:))
         return NS_EXTRA(NSTextView, self)->_isSelectable && [self selectedRange].length > 0;
-    else if ([item action] == @selector(paste:))
+    else if (action == @selector(paste:))
         return NS_EXTRA(NSTextView, self)->_isEditable;
-    else if ([item action] == @selector(selectAll:))
-        return NS_EXTRA(NSTextView, self)->_isSelectable && [NS_EXTRA(NSTextView, self)->_textStorage length] > 0;
-    else if ([item action] == @selector(undo:))
+    else if (action == @selector(selectAll:))
+        // Enabled in a selectable view whether or not it holds text; disabled in one that is not selectable (observed on
+        // macOS 26.1, mac probe p32-selectall-validation.m, run output sections 1, 3, 5 and 6: an empty plain view and an
+        // empty field editor answer YES, a view that is neither editable nor selectable answers NO).
+        // Test: appkit-textview-selection-commands, appkit-field-editor-select-all (empty_field)
+        return NS_EXTRA(NSTextView, self)->_isSelectable;
+    else if (action == @selector(undo:))
         return NS_EXTRA(NSTextView, self)->_allowsUndo ? [[self undoManager] canUndo] : NO;
-    else if ([item action] == @selector(redo:))
+    else if (action == @selector(redo:))
         return NS_EXTRA(NSTextView, self)->_allowsUndo ? [[self undoManager] canRedo] : NO;
-    else if ([item action] == @selector(orderFrontFindPanel:))
+    else if (action == @selector(orderFrontFindPanel:))
         return YES;
-    else if ([item action] == @selector(performFindPanelAction:)) {
+    else if (action == @selector(performFindPanelAction:)) {
         NSInteger tag = [item tag];
         if (tag == NSFindPanelActionSetFindString)
             return [self selectedRange].length > 0;
         return YES;
     }
-    else if ([item action] == @selector(toggleContinuousSpellChecking:)) {
-        [item setState: [self isContinuousSpellCheckingEnabled]];
+    else if (action == @selector(toggleContinuousSpellChecking:)) {
+        if ([(id) item respondsToSelector: @selector(setState:)])
+            [(NSMenuItem *) item setState: [self isContinuousSpellCheckingEnabled] ? NSOnState : NSOffState];
     }
 
     // The toggles show their state; they and the commands that change the text
     // or its attributes are only available in an editable view (observed on
     // macOS 10.14.4 and 26.7.3).
     // Test: appkit-textview-editing-api.m (validating menu items)
-    SEL action = [item action];
     if (action == @selector(toggleAutomaticQuoteSubstitution:) ||
         action == @selector(toggleAutomaticDashSubstitution:) ||
         action == @selector(toggleAutomaticLinkDetection:) ||
@@ -4003,7 +4068,8 @@ typedef NS_ENUM(NSInteger, NSTextViewKillKind) {
             on = [self smartInsertDeleteEnabled];
         else
             on = [self isGrammarCheckingEnabled];
-        [item setState: on ? NSOnState : NSOffState];
+        if ([(id) item respondsToSelector: @selector(setState:)])
+            [(NSMenuItem *) item setState: on ? NSOnState : NSOffState];
         return NS_EXTRA(NSTextView, self)->_isEditable;
     }
     if (action == @selector(turnOffKerning:) || action == @selector(tightenKerning:) ||
@@ -4016,6 +4082,10 @@ typedef NS_ENUM(NSInteger, NSTextViewKillKind) {
         action == @selector(pasteAsRichText:))
         return NS_EXTRA(NSTextView, self)->_isEditable;
     return YES;
+}
+
+- (BOOL) validateMenuItem: (NSMenuItem *) item {
+    return [self validateUserInterfaceItem: item];
 }
 
 - (void) orderFrontFindPanel: (id) sender {

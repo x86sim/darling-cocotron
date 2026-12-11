@@ -82,6 +82,9 @@ typedef NS_ENUM(NSInteger, NSScrollViewFindBarPosition) {
         NSScrollerStyle _scrollerStyle;
         BOOL _usesPredominantAxisScrolling;
         NSInteger _allowedPocketEdges;
+        NSView *_horizontalFloatingContainer;
+        NSView *_verticalFloatingContainer;
+        NSEdgeInsets _scrollerInsets;
     NS_EXTRA_IVARS_END(NSScrollView)
 }
 
@@ -93,6 +96,7 @@ typedef NS_ENUM(NSInteger, NSScrollViewFindBarPosition) {
 // Stored only: a scroll wheel event scrolls along both of its axes either way.
 @property BOOL usesPredominantAxisScrolling;
 @property NSEdgeInsets contentInsets;
+@property NSEdgeInsets scrollerInsets;
 
 + (NSSize) frameSizeForContentSize: (NSSize) contentSize
              hasHorizontalScroller: (BOOL) hasHorizontalScroller
