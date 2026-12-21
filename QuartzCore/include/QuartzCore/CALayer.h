@@ -186,10 +186,12 @@ CA_EXPORT CAToneMapMode const CAToneMapModeIfSupported;
         BOOL _allowsGroupBlending;
         BOOL _allowsDisplayCompositing;
         BOOL _needsLayoutOnGeometryChange;
+        BOOL _hasAnimations;
         uint32_t _disableUpdateMask;
         BOOL _allowsHitTesting;
         BOOL _shadowPathIsBounds;
         BOOL _hasBeenCommitted;
+        BOOL _punchoutShadow;
     NS_EXTRA_IVARS_END(CALayer)
 }
 
@@ -264,10 +266,10 @@ CA_EXPORT CAToneMapMode const CAToneMapModeIfSupported;
 @property(getter=isHidden) BOOL hidden;
 @property BOOL allowsGroupOpacity;
 // allowsGroupBlending, allowsDisplayCompositing, needsLayoutOnGeometryChange, disableUpdateMask,
-// allowsHitTesting, shadowPathIsBounds and hasBeenCommitted are implemented (CALayer.m), but not
-// declared here: they are private on macOS, not in the SDK's CALayer.h, and clients that use them
-// declare them themselves (WebKit's QuartzCoreSPI.h redeclares them in a class extension, which a
-// public declaration makes an error).
+// allowsHitTesting, shadowPathIsBounds, hasBeenCommitted and punchoutShadow are implemented
+// (CALayer.m), but not declared here: they are private on macOS, not in the SDK's CALayer.h,
+// and clients that use them declare them themselves (WebKit's QuartzCoreSPI.h redeclares them
+// in a class extension, which a public declaration makes an error).
 
 // Stored only; CARenderer does not yet antialias layer edges.
 @property BOOL allowsEdgeAntialiasing;

@@ -413,6 +413,17 @@ static NSFont *fontInFamilyWithWeight(NSString *family, CGFloat size, NSFontWeig
     return [self systemFontOfSize: size weight: weight];
 }
 
+// GUESS, not in the public documentation: a private class method an app was seen to send; the signature is unverified.
+// Answered as the style's preferred font with the traits added to the ones it has, or that font if no such face exists.
++ (NSFont *) preferredFontForTextStyle: (NSFontTextStyle) style
+                  addingSymbolicTraits: (NSFontSymbolicTraits) traits {
+    NSFont *font = [self preferredFontForTextStyle: style options: nil];
+    NSFontDescriptor *descriptor = [[font fontDescriptor]
+            fontDescriptorWithSymbolicTraits: [[font fontDescriptor] symbolicTraits] | traits];
+    NSFont *result = [NSFont fontWithDescriptor: descriptor size: [font pointSize]];
+    return result != nil ? result : font;
+}
+
 // The title bar font is the window title UI font: regular, 13 points by default
 // (macOS 10.14.4).
 + (NSFont *) titleBarFontOfSize: (CGFloat) size {
@@ -727,6 +738,41 @@ static NSFont *fontInFamilyWithWeight(NSString *family, CGFloat size, NSFontWeig
 {
     NSUnimplementedMethod();
     return 0;
+}
+
+- (NSFont *) fontWithSize: (CGFloat) fontSize {
+    BOOL requestedPositive = (fontSize > 0);
+    CGFloat targetSize = requestedPositive ? fontSize : _pointSize;
+    BOOL sameSize = !requestedPositive || targetSize == _pointSize;
+    if (!NS_EXTRA(NSFont, self)->_isScreenFont && sameSize)
+        return self;
+
+    CTFontRef ctFont = NS_EXTRA(NSFont, self)->_ctFont;
+    if (ctFont != NULL) {
+        CTFontRef source = ctFont;
+        CTFontRef copied = NULL;
+        if (!sameSize) {
+            copied = CTFontCreateCopyWithAttributes(ctFont, targetSize, &CGAffineTransformIdentity, NULL);
+            if (copied != NULL)
+                source = copied;
+        }
+        NSFont *result = [NSFont _fontWithCoreTextFont: source
+                                                  name: _name
+                                              encoding: NS_EXTRA(NSFont, self)->_encoding];
+        if (copied != NULL)
+            CFRelease(copied);
+        if (result != nil) {
+            if (sameSize) {
+                result->_pointSize = _pointSize;
+                memcpy(NS_EXTRA(NSFont, result)->_matrix, NS_EXTRA(NSFont, self)->_matrix,
+                       sizeof(NS_EXTRA(NSFont, self)->_matrix));
+            }
+            return result;
+        }
+    }
+
+    NSFont *result = [NSFont fontWithName: _name size: targetSize];
+    return result != nil ? result : self;
 }
 
 - copyWithZone: (NSZone *) zone {
@@ -1224,20 +1270,27 @@ static const CGFloat NSFontDefaultScreenIntegerAdvancementsLimit = 16;
 // descriptor (features, variations) it was made with.
 @implementation NSFont (CoreTextFonts)
 
-+ (NSFont *) _fontWithCoreTextFont: (CTFontRef) ctFont {
++ (NSFont *) _fontWithCoreTextFont: (CTFontRef) ctFont
+                              name: (NSString *) name
+                          encoding: (NSStringEncoding) encoding
+{
     CGFontRef cgFont = CTFontCopyGraphicsFont(ctFont, NULL);
     if (cgFont == NULL)
         return nil;
     // Not entered in the font cache, like the screen fonts.
     NSFont *font = [[self alloc] init];
-    font->_name = (NSString *) CTFontCopyPostScriptName(ctFont);
+    font->_name = (name != nil) ? [name copy] : (NSString *) CTFontCopyPostScriptName(ctFont);
     font->_pointSize = CTFontGetSize(ctFont);
     NS_EXTRA(NSFont, font)->_matrix[0] = font->_pointSize;
     NS_EXTRA(NSFont, font)->_matrix[3] = font->_pointSize;
-    NS_EXTRA(NSFont, font)->_encoding = NSUnicodeStringEncoding;
+    NS_EXTRA(NSFont, font)->_encoding = encoding;
     NS_EXTRA(NSFont, font)->_cgFont = cgFont;
     NS_EXTRA(NSFont, font)->_ctFont = (CTFontRef) [(id) ctFont retain];
     return [font autorelease];
+}
+
++ (NSFont *) _fontWithCoreTextFont: (CTFontRef) ctFont {
+    return [self _fontWithCoreTextFont: ctFont name: nil encoding: NSUnicodeStringEncoding];
 }
 
 @end

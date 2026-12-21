@@ -30,6 +30,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 #include <stdint.h>
 #include <stdlib.h>
 #import <AppKit/NSPrivateConstants.h>
+#import "NSTableViewStyleData.h"
 
 NSString *const NSTableViewSelectionIsChangingNotification =
         @"NSTableViewSelectionIsChangingNotification";
@@ -38,6 +39,14 @@ NSString *const NSTableViewSelectionDidChangeNotification =
 // Placeholder value (Medium), NEEDS-REAL-MAC: the public header documents only the enumerator.
 NSTableViewRowSizeStyle NSTableViewCurrentRowSizeStyle(void) {
     return NSTableViewRowSizeStyleMedium;
+}
+
+static NSTableViewRowSizeStyle clampedStyleDataRowSize(NSTableViewRowSizeStyle rowSize) {
+    if (rowSize < NSTableViewRowSizeStyleCustom)
+        return NSTableViewRowSizeStyleCustom;
+    if (rowSize > NSTableViewRowSizeStyleLarge)
+        return NSTableViewRowSizeStyleLarge;
+    return rowSize;
 }
 
 NSString *const NSTableViewColumnDidMoveNotification =
@@ -227,7 +236,25 @@ static void sendClickAction(NSTableView *table, NSInteger clickCount) {
         NS_EXTRA(NSTableView, self)->_allowsMultipleSelection = (flags & 0x08000000) ? YES : NO;
         NS_EXTRA(NSTableView, self)->_allowsEmptySelection = (flags & 0x10000000) ? YES : NO;
         NS_EXTRA(NSTableView, self)->_allowsColumnSelection = (flags & 0x04000000) ? YES : NO;
+        // Interface Builder archives the spacing as two floats; the documented default is {3, 2}.
         _intercellSpacing = NSMakeSize(3.0, 2.0);
+        if ([keyed containsValueForKey: @"NSIntercellSpacingWidth"])
+            _intercellSpacing.width = [keyed decodeFloatForKey: @"NSIntercellSpacingWidth"];
+        if ([keyed containsValueForKey: @"NSIntercellSpacingHeight"])
+            _intercellSpacing.height = [keyed decodeFloatForKey: @"NSIntercellSpacingHeight"];
+        NS_EXTRA(NSTableView, self)->_selectionHighlightStyle = NSTableViewSelectionHighlightStyleRegular;
+        if ([keyed containsValueForKey: @"NSTableViewSelectionHighlightStyle"])
+            NS_EXTRA(NSTableView, self)->_selectionHighlightStyle = (NSTableViewSelectionHighlightStyle) [keyed
+                    decodeIntegerForKey: @"NSTableViewSelectionHighlightStyle"];
+        // An archive without the key predates row size styles: its rows keep NSRowHeight (Custom),
+        // not the Default style's metrics.
+        if ([keyed containsValueForKey: @"NSTableViewRowSizeStyle"]) {
+            NS_EXTRA(NSTableView, self)->_rowSizeStyle =
+                    (NSTableViewRowSizeStyle) [keyed decodeIntegerForKey: @"NSTableViewRowSizeStyle"];
+            // The nib's NSRowHeight keeps governing the rows; the style's metrics apply once
+            // the style or the table style is set at run time.
+            NS_EXTRA(NSTableView, self)->_styledRowHeight = _standardRowHeight;
+        }
         NS_EXTRA(NSTableView, self)->_selectedRowIndexes = [[NSIndexSet alloc] init];
         NS_EXTRA(NSTableView, self)->_selectedColumns = [[NSMutableArray alloc] init];
         NS_EXTRA(NSTableView, self)->_registeredNibs = [[NSMutableDictionary alloc] init];
@@ -408,6 +435,8 @@ static void sendClickAction(NSTableView *table, NSInteger clickCount) {
     [NS_EXTRA(NSTableView, self)->_toolTipSignature release];
     [NS_EXTRA(NSTableView, self)->_indicatorImages release];
     [NS_EXTRA(NSTableView, self)->_autosaveName release];
+    [NS_EXTRA(NSTableView, self)->_styleData release];
+    NS_EXTRA(NSTableView, self)->_styleData = nil;
     NS_EXTRA_FREE(NSTableView, self);
     [super dealloc];
 }
@@ -1034,11 +1063,13 @@ static CGFloat rowHeightAtIndex(NSTableView *self, NSInteger index) {
         NS_EXTRA(NSTableView, self)->_rowHeights[i] = [self _effectiveRowHeight];
 
     [self tile];
+    [self invalidateIntrinsicContentSize];
 }
 
 - (void) setIntercellSpacing: (NSSize) size {
     _intercellSpacing = size;
     [self setNeedsDisplay: YES];
+    [self invalidateIntrinsicContentSize];
 }
 
 - (void) setBackgroundColor: (NSColor *) color {
@@ -1139,6 +1170,9 @@ static CGFloat rowHeightAtIndex(NSTableView *self, NSInteger index) {
     if (style != NSTableViewRowSizeStyleCustom)
         NS_EXTRA(NSTableView, self)->_styledRowHeight =
                 styledRowHeightForStyle([self effectiveRowSizeStyle], [self style]);
+    id sd = NS_EXTRA(NSTableView, self)->_styleData;
+    if ([sd isKindOfClass: [NSTableViewStyleData class]])
+        [(NSTableViewStyleData *) sd setRowSizeStyle: clampedStyleDataRowSize([self effectiveRowSizeStyle])];
     [self tile];
 }
 
@@ -1661,6 +1695,7 @@ static CGFloat rowHeightAtIndex(NSTableView *self, NSInteger index) {
         free(NS_EXTRA(NSTableView, self)->_rowHeights);
         NS_EXTRA(NSTableView, self)->_rowHeights = NULL;
         NS_EXTRA(NSTableView, self)->_rowHeightsCount = 0;
+        [self invalidateIntrinsicContentSize];
         return;
     }
 
@@ -1737,6 +1772,7 @@ static CGFloat rowHeightAtIndex(NSTableView *self, NSInteger index) {
             [self _cellViewAtColumn: (col == 0xFFFFFF ? 0 : col) row: r make: NO];
     }
     [self setNeedsDisplay: YES];
+    [self invalidateIntrinsicContentSize];
 }
 
 - (void) beginUpdates {
@@ -1839,6 +1875,7 @@ static CGFloat rowHeightAtIndex(NSTableView *self, NSInteger index) {
          ([selection count] == 0 && !NS_EXTRA(NSTableView, self)->_allowsEmptySelection && numberOfRows > 0 &&
           [NS_EXTRA(NSTableView, self)->_selectedColumns count] == 0)))
         [self _setSelectedRowIndexes: selection];
+    [self invalidateIntrinsicContentSize];
 }
 
 - (void) reloadData {
@@ -3351,12 +3388,6 @@ static void fillBackgroundRect(NSColor *color, NSRect rect) {
     return [self _dataSourceAcceptDrop: sender];
 }
 
-- (void) draggingEnded: (id<NSDraggingInfo>) sender {
-    NS_EXTRA(NSTableView, self)->_draggingTargetKnown = NO;
-    if (NS_EXTRA(NSTableView, self)->_draggingTargetShown)
-        [self _showDropTarget: NO];
-}
-
 - (NSString *) description {
     return [NSString stringWithFormat: @"<%@ %0x08lx tableColumns: %@>",
                                        [self class], self, _tableColumns];
@@ -4128,11 +4159,25 @@ static void markSubtreeNeedsDisplay(NSView *view) {
 
 @implementation NSTableView (NSTableViewSwiftUISupport)
 
+static NSTableViewEffectiveStyle tableEffectiveStyleForStyle(NSTableViewStyle style) {
+    switch (style) {
+    case NSTableViewStyleFullWidth:
+        return NSTableViewEffectiveStyleFullWidth;
+    case NSTableViewStyleInset:
+        return NSTableViewEffectiveStyleInset;
+    case NSTableViewStyleSourceList:
+        return NSTableViewEffectiveStyleSourceList;
+    case NSTableViewStylePlain:
+    case NSTableViewStyleAutomatic:
+    default:
+        return NSTableViewEffectiveStylePlain;
+    }
+}
+
 // QUIRK: -_totalHeightOfTableView and -_styleData are sent by SwiftUI's outline list view (an NSOutlineView
 // subclass) to size itself, but are in no public header. The names are from runtime observation and the
-// meanings are inferred: the height of all rows, and an opaque style record. The height is the sum of the
-// row heights and the intercell spacing, which is what -rectOfRow: lays out; the style record is nil.
-// Test: tests/appkit-table-view-total-height.m
+// meanings are inferred: the height of all rows and an NSTableViewStyleData record tracking the table's style.
+// Test: tests/appkit-table-view-total-height.m, tests/appkit-table-view-style-data-accessor.m
 - (CGFloat) _totalHeightOfTableView {
     CGFloat height = 0.;
     NSInteger rows = [self numberOfRows];
@@ -4142,8 +4187,25 @@ static void markSubtreeNeedsDisplay(NSView *view) {
     return height;
 }
 
+- (NSSize) intrinsicContentSize {
+    return NSMakeSize(NSViewNoIntrinsicMetric, [self _totalHeightOfTableView]);
+}
+
 - (id) _styleData {
-    return nil;
+    if (NS_EXTRA(NSTableView, self)->_styleData == nil) {
+        NS_EXTRA(NSTableView, self)->_styleData = [[NSTableViewStyleData alloc]
+                initWithEffectiveStyle: tableEffectiveStyleForStyle([self effectiveStyle])
+                          rowSizeStyle: clampedStyleDataRowSize([self effectiveRowSizeStyle])];
+    }
+    return NS_EXTRA(NSTableView, self)->_styleData;
+}
+
+- (void) _setStyleData: (id) styleData {
+    if (NS_EXTRA(NSTableView, self)->_styleData == styleData)
+        return;
+    [styleData retain];
+    [NS_EXTRA(NSTableView, self)->_styleData release];
+    NS_EXTRA(NSTableView, self)->_styleData = styleData;
 }
 
 @end
@@ -4169,6 +4231,9 @@ static void markSubtreeNeedsDisplay(NSView *view) {
         NS_EXTRA(NSTableView, self)->_rowSizeStyle != NSTableViewRowSizeStyleCustom) {
         [self _updateLayoutForStyledRowHeightChange];
     }
+    id sd = NS_EXTRA(NSTableView, self)->_styleData;
+    if ([sd isKindOfClass: [NSTableViewStyleData class]])
+        [(NSTableViewStyleData *) sd setEffectiveStyle: tableEffectiveStyleForStyle([self effectiveStyle])];
 }
 
 // Private AppKit: the insets a table view style adds around its rows. Cocotron

@@ -1031,27 +1031,15 @@ static const CGFloat kTitleStripHeight = 22;
     [_waylandConnection flush];
 }
 
-// Unless the client says otherwise, the geometry of a toplevel is the bounding box of its surface and the surfaces attached to
-// it, so a window attached to it that lies beside it (or above, with its title strip) would be taken by the compositor for a
-// part of it, and the compositor would size and place the toplevel for the whole. A toplevel that has windows attached says
-// that its geometry is its own surface.
-- (BOOL) hasAttachedWindows {
-    BOOL found = NO;
-    NSArray *windows = [_waylandConnection copyAllWindows];
-    for (CGSWindowWayland *window in windows)
-        if ([window isKindOfClass: [CGSWindowWayland class]] && window != self && window->_role == CGSWaylandRoleSubsurface &&
-            [window subsurfaceRoot] == self) {
-            found = YES;
-            break;
-        }
-    [windows release];
-    return found;
-}
-
+// Unless the client says otherwise, the geometry of a toplevel is the bounding box of its surface and the surfaces attached
+// to it. A window attached to it that lies beside it (or above, with its title strip) would be taken by the compositor for a
+// part of it, and so would a subsurface of its content that reaches past the window (a Metal layer whose view is larger
+// than the content area, which is clipped on other platforms): the compositor would size and place the toplevel for the
+// whole and answer every change of the box with a configure. A toplevel says that its geometry is its own surface.
 - (void) updateWindowGeometryForSize: (CGSize) size {
     if (_xdgSurface == NULL || _role != CGSWaylandRoleToplevel || !(size.width >= 1) || !(size.height >= 1))
         return;
-    if (_geometrySet ? CGSizeEqualToSize(size, _geometrySize) : ![self hasAttachedWindows])
+    if (_geometrySet && CGSizeEqualToSize(size, _geometrySize))
         return;
     union wl_argument geometry[4] = {{.i = 0}, {.i = 0}, {.i = (int32_t) ceil(size.width)}, {.i = (int32_t) ceil(size.height)}};
     WaylandMarshal(_xdgSurface, WP_XDG_SURFACE_SET_WINDOW_GEOMETRY, NULL, 0, geometry);
@@ -2241,6 +2229,9 @@ static const CGFloat kTitleStripHeight = 22;
         _uiActivated = activated;
         if (activated) {
             [self bumpOrder];
+            // The compositor made a toplevel of the process the active one: the process has the focus, as a keyboard
+            // enter would tell. A seat that has no keyboard (yet) never sends that enter.
+            _CGSNativeFocusReport(YES);
             // Only the change to activated shows a restore: a configure that repeats the state of a window that was active
             // when it was minimized may already be on its way.
             [self endMinimized];
