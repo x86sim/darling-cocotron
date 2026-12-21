@@ -105,6 +105,9 @@ typedef enum {
 + (NSFont *) systemFontOfSize: (CGFloat) size weight: (CGFloat) weight;
 + (NSFont *) preferredFontForTextStyle: (NSFontTextStyle) style
                                options: (NSDictionary<NSFontTextStyleOptionKey, id> *) options;
+// Private; the signature is a GUESS.
++ (NSFont *) preferredFontForTextStyle: (NSFontTextStyle) style
+                  addingSymbolicTraits: (NSFontSymbolicTraits) traits;
 + (NSFont *) titleBarFontOfSize: (CGFloat) size;
 + (NSFont *) toolTipsFontOfSize: (CGFloat) size;
 + (nullable NSFont *) userFontOfSize: (CGFloat) size;
@@ -138,6 +141,7 @@ typedef enum {
 @property(nonatomic, readonly) NSFont *printerFont;
 @property(nonatomic, readonly) NSFont *screenFont;
 - (NSFont *) screenFontWithRenderingMode: (NSFontRenderingMode) mode;
+- (NSFont *) fontWithSize: (CGFloat) fontSize;
 
 @property(nonatomic, readonly) NSRect boundingRectForFont;
 - (NSRect) boundingRectForGlyph: (NSGlyph) glyph;

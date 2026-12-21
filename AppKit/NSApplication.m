@@ -303,6 +303,13 @@ static NSInteger cachedLayoutDirection = -1;
     [self sharedApplication];
 }
 
+// The element that has the accessibility focus: the first responder of the key window, or the window itself when it has none,
+// and nothing without a key window. Test: tests/appkit-accessibility-focused-element.m.
+- accessibilityFocusedUIElement {
+    NSWindow *window = [self keyWindow];
+    return [window firstResponder] ?: window;
+}
+
 + (NSApplication *) sharedApplication {
     if (NSApp == nil) {
         [[self alloc] init]; // NSApp must be nil inside init
@@ -876,12 +883,37 @@ static NSMutableArray *pendingOpenURLs = nil;
     return NS_EXTRA(NSApplication, self)->_windowsMenu;
 }
 
++ (BOOL) automaticallyNotifiesObserversForKey: (NSString *) key {
+    if ([key isEqualToString: @"mainWindow"] || [key isEqualToString: @"keyWindow"]) {
+        return NO;
+    }
+    return [super automaticallyNotifiesObserversForKey: key];
+}
+
 - (NSWindow *) mainWindow {
     return _mainWindow;
 }
 
 - (void) _setMainWindow: (NSWindow *) window {
+    if (_mainWindow == window) {
+        return;
+    }
+
+    // Explicit retain/release keeps temporary references scoped so callers like
+    // -_checkForReleasedWindows still observe the original retainCount afterwards.
+    NSWindow *previous = [_mainWindow retain];
+    NSWindow *next = [window retain];
+
+    [self willChangeValueForKey: @"mainWindow"];
+    [previous willChangeValueForKey: @"mainWindow"];
+    [next willChangeValueForKey: @"mainWindow"];
     _mainWindow = window;
+    [next didChangeValueForKey: @"mainWindow"];
+    [previous didChangeValueForKey: @"mainWindow"];
+    [self didChangeValueForKey: @"mainWindow"];
+
+    [next release];
+    [previous release];
 }
 
 - (NSWindow *) keyWindow {
@@ -889,7 +921,23 @@ static NSMutableArray *pendingOpenURLs = nil;
 }
 
 - (void) _setKeyWindow: (NSWindow *) window {
+    if (_keyWindow == window) {
+        return;
+    }
+
+    NSWindow *previous = [_keyWindow retain];
+    NSWindow *next = [window retain];
+
+    [self willChangeValueForKey: @"keyWindow"];
+    [previous willChangeValueForKey: @"keyWindow"];
+    [next willChangeValueForKey: @"keyWindow"];
     _keyWindow = window;
+    [next didChangeValueForKey: @"keyWindow"];
+    [previous didChangeValueForKey: @"keyWindow"];
+    [self didChangeValueForKey: @"keyWindow"];
+
+    [next release];
+    [previous release];
 }
 
 // The icon of the main bundle, named by CFBundleIconFile (the name may leave out the .icns extension).
@@ -1824,6 +1872,24 @@ static void applicationDelegateNotifications(NSDelegateNotification notes[16]) {
 
 - (BOOL) _isFinishedLaunching {
     return NS_EXTRA(NSApplication, self)->_finishedLaunching;
+}
+
+// Private. An application sends isRunningTest and then isLaunchedForTesting to its NSApplication subclass at launch (a launch that
+// answers neither raises an unrecognized selector exception and the app goes on without finishing its startup). Neither
+// the subclass nor anything it inherits defines them; nothing public documents either name. GUESS: both are test
+// environment probes, and an app that is not under a test harness answers NO. A category an application framework defines
+// on NSApplication normally replaces these (the order in which categories of different images attach is undefined).
+- (BOOL) isRunningTest {
+    return NO;
+}
+
+- (BOOL) isLaunchedForTesting {
+    return NO;
+}
+
+// GUESS: private selector an application sends once its launch is done (caught as unrecognized in a run); there is no launch
+// bookkeeping to complete here.
+- (void) markAppLaunchComplete {
 }
 
 - (void) finishLaunching {
