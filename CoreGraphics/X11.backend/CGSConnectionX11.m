@@ -108,7 +108,8 @@ static int errorHandler(Display* display, XErrorEvent* errorEvent)
 // then fails with BadWindow, which is no error there. The same holds for a window of another client that the server
 // named a moment ago, such as the focused one. Any other error goes to the handler that was installed
 // before. The handler is swapped through the process-wide XSetErrorHandler and a file-scope variable, which is
-// safe only because the connection and these methods are used from the main thread alone.
+// safe only while the connection and these methods are used from the main thread alone; nothing enforces that for
+// CGWindowListCopyWindowInfo, which runs on its caller's thread.
 static XErrorHandler previousOrderingErrorHandler;
 
 static int ignoreBadWindowWhileOrdering(Display* display, XErrorEvent* errorEvent)
@@ -120,14 +121,16 @@ static int ignoreBadWindowWhileOrdering(Display* display, XErrorEvent* errorEven
 
 // Runs requests about a window that can be destroyed at any moment. A request that has no reply (XSelectInput) is
 // answered by an error only when the server gets to it, so those are followed by a round trip before the handler is
-// put back; the requests that have a reply (property reads) get their error back as they return.
+// put back; the requests that have a reply (property reads) get their error back as they return. Calls can be nested.
 static void withBadWindowIgnored(Display* display, BOOL requestsWithoutReply, void (*requests)(void* context),
 	void* context)
 {
 	if (requestsWithoutReply)
 		XSync(display, False);
 	XErrorHandler previousHandler = XSetErrorHandler(ignoreBadWindowWhileOrdering);
-	previousOrderingErrorHandler = previousHandler;
+	XErrorHandler outerOrderingErrorHandler = previousOrderingErrorHandler;
+	if (previousHandler != ignoreBadWindowWhileOrdering)
+		previousOrderingErrorHandler = previousHandler;
 	@try
 	{
 		requests(context);
@@ -137,7 +140,7 @@ static void withBadWindowIgnored(Display* display, BOOL requestsWithoutReply, vo
 	@finally
 	{
 		XSetErrorHandler(previousHandler);
-		previousOrderingErrorHandler = NULL;
+		previousOrderingErrorHandler = outerOrderingErrorHandler;
 	}
 }
 
@@ -286,7 +289,11 @@ static void beforeWaitingCallback(CFRunLoopObserverRef observer, CFRunLoopActivi
 
 	if (XkbLibraryVersion(&major, &minor) && XkbQueryExtension(_display, NULL, &_xkbEventBase, &major, &minor, NULL))
 	{
-		XkbSelectEvents(_display, XkbUseCoreKbd, XkbMapNotifyMask | XkbNewKeyboardNotifyMask | XkbStateNotifyMask, 1);
+		// The last argument says which of the events named before it to select, not whether to select them.
+		const unsigned keymapEvents = XkbMapNotifyMask | XkbNewKeyboardNotifyMask;
+		XkbSelectEvents(_display, XkbUseCoreKbd, keymapEvents, keymapEvents);
+		// Of the state, the layout group only: the whole event also reports every modifier and button change.
+		XkbSelectEventDetails(_display, XkbUseCoreKbd, XkbStateNotify, XkbGroupStateMask, XkbGroupStateMask);
 
 		// A held key reports its repeats as key presses without a release in between, which is what
 		// tells the keyboard a press is a repeat (without it, every repeat is a release and a press).
@@ -417,6 +424,26 @@ static void beforeWaitingCallback(CFRunLoopObserverRef observer, CFRunLoopActivi
 	[_dragSupport release];
 
 	[super dealloc];
+}
+
+// Drops the layout of the previous keymap or layout group; it is rebuilt when next asked for.
+-(void) _keyboardLayoutChanged
+{
+	// TODO: Emit kTISNotifySelectedKeyboardInputSourceChanged via NSDistributedNotificationCenter
+
+	@synchronized (self)
+	{
+		[_keyboardLayout release];
+		_keyboardLayout = nil;
+	}
+}
+
+-(void) _keyboardMappingChanged
+{
+	// A sequence in progress ends with the keymap that started it. A change of the group does not end it:
+	// the key that selects the other group may be released between a dead key and its letter.
+	[_keyboard keymapChanged];
+	[self _keyboardLayoutChanged];
 }
 
 -(CGSKeyboardLayout*) createKeyboardLayout
@@ -702,14 +729,31 @@ static double windowOpacity(Display* display, Window window)
 	return opacity;
 }
 
+struct WindowListQuery {
+	CGSConnectionX11* connection;
+	NSMutableArray<NSDictionary*>* descriptions;
+};
+
+static void queryWindowList(void* context)
+{
+	struct WindowListQuery* query = (struct WindowListQuery*) context;
+	[query->connection _addWindowDescriptionsTo: query->descriptions];
+}
+
 -(NSArray<NSDictionary*>*) copyWindowDescriptions
 {
-	NSMutableArray<NSDictionary*>* result = [[NSMutableArray alloc] init];
+	struct WindowListQuery query = { self, [[NSMutableArray alloc] init] };
+	withBadWindowIgnored(_display, YES, queryWindowList, &query); // YES: errors of earlier requests are still reported
+	return query.descriptions;
+}
+
+-(void) _addWindowDescriptionsTo:(NSMutableArray<NSDictionary*>*) result
+{
 	Window root = DefaultRootWindow(_display), rootReturn, parentReturn, *children = NULL;
 	unsigned int count = 0;
 
 	if (!XQueryTree(_display, root, &rootReturn, &parentReturn, &children, &count))
-		return result;
+		return;
 
 	Atom wmState = XInternAtom(_display, "WM_STATE", True);
 	Atom netWmPid = XInternAtom(_display, "_NET_WM_PID", True);
@@ -792,7 +836,6 @@ static double windowOpacity(Display* display, Window window)
 
 	if (children != NULL)
 		XFree(children);
-	return result;
 }
 
 +(CGSX11Pointer*) _processPointer
@@ -992,7 +1035,7 @@ static double windowOpacity(Display* display, Window window)
 	XkbStateRec state;
 	if (XkbGetState(_display, XkbUseCoreKbd, &state) != Success)
 		return decoded;
-	uint64_t flags = [CGSX11Keyboard flagsForState: state.mods];
+	uint64_t flags = [_keyboard flagsForState: state.mods];
 	const uint64_t modifiers = kCGEventFlagMaskShift | kCGEventFlagMaskControl | kCGEventFlagMaskAlphaShift |
 		kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate | kCGEventFlagMaskSecondaryFn;
 	return (decoded & modifiers) == flags ? decoded : flags;
@@ -1239,6 +1282,14 @@ static NSArray<NSNumber*>* rootWindowList(Display* display, const char* name);
 			break;
 		case KeymapNotify:
 			break;
+		case MappingNotify:
+			// The core protocol's keymap change: all a server without XKB sends, and also sent for xmodmap's.
+			if (event->xmapping.request != MappingPointer)
+			{
+				XRefreshKeyboardMapping(&event->xmapping);
+				[self _keyboardMappingChanged];
+			}
+			return YES;
 		case Expose:
 			break;
 		case ConfigureNotify:
@@ -1267,20 +1318,17 @@ static NSArray<NSNumber*>* rootWindowList(Display* display, const char* name);
 			BOOL keymapChanged = xkbevt->any.xkb_type == XkbMapNotify || xkbevt->any.xkb_type == XkbNewKeyboardNotify;
 			BOOL groupChanged = xkbevt->any.xkb_type == XkbStateNotify && _keyboardLayoutGroup != xkbevt->state.group;
 
-			// Invalidate cached keyboard layout information
-			if (keymapChanged || groupChanged)
-			{
-				// A sequence in progress ends with the keymap that started it.
-				[_keyboard resetComposition];
-				// TODO: Emit kTISNotifySelectedKeyboardInputSourceChanged via NSDistributedNotificationCenter
+			// Before anything is rebuilt from Xlib's copy of the map (XLookupString, XkbKeycodeToKeysym).
+			if (xkbevt->any.xkb_type == XkbMapNotify)
+				XkbRefreshKeyboardMapping(&xkbevt->map);
 
-				@synchronized (self)
-				{
-					[_keyboardLayout release];
-					_keyboardLayout = nil;
-				}
-				if (groupChanged)
-					_keyboardLayoutGroup = xkbevt->state.group;
+			// Invalidate cached keyboard layout information
+			if (keymapChanged)
+				[self _keyboardMappingChanged];
+			else if (groupChanged)
+			{
+				[self _keyboardLayoutChanged];
+				_keyboardLayoutGroup = xkbevt->state.group;
 			}
 
 			return YES;
@@ -2360,6 +2408,19 @@ static BOOL windowBelongsToProcess(Display* display, Window window, int depth)
 	return found;
 }
 
+struct CursorUnderPointer {
+	Display* display;
+	Window window;
+	Cursor cursor;
+};
+
+static void defineCursorIfOwnWindow(void* context)
+{
+	struct CursorUnderPointer* pointer = (struct CursorUnderPointer*) context;
+	if (windowBelongsToProcess(pointer->display, pointer->window, 2))
+		XDefineCursor(pointer->display, pointer->window, pointer->cursor);
+}
+
 // The windows the connection made show the cursor; so does the process' window under the pointer that is not one of
 // them (a framework above that made its own X windows; it asks again as the pointer enters one), and the cursor
 // stays the process' while the pointer is over it. A window of another process is left alone.
@@ -2404,9 +2465,8 @@ static BOOL windowBelongsToProcess(Display* display, Window window, int depth)
 	{
 		// The window under the pointer is checked once, until the cursor or that window changes.
 		_appliedUnderPointer = child;
-		_appliedUnderPointerBelongs = windowBelongsToProcess(_display, child, 2);
-		if (_appliedUnderPointerBelongs)
-			XDefineCursor(_display, child, cursor);
+		struct CursorUnderPointer pointer = { _display, child, cursor };
+		withBadWindowIgnored(_display, YES, defineCursorIfOwnWindow, &pointer);
 	}
 	XFlush(_display);
 }

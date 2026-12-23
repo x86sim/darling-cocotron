@@ -30,6 +30,7 @@
 #import <IOKit/graphics/IOGraphicsLib.h>
 #import <IOKit/graphics/IOGraphicsTypes.h>
 #include <dlfcn.h>
+#include <elfcalls.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -37,6 +38,8 @@
 #if defined(HAVE_PIPEWIRE) && HAVE_PIPEWIRE
 #include <screen_capture_backend.h>
 #endif
+
+extern struct elf_calls *_elfcalls;
 
 // not sure what type or value this has
 unsigned int kCGDisplayPixelHeight = 8200;
@@ -346,6 +349,22 @@ CGError _CGSDisplayGetLogicalOrigin(CGDirectDisplayID display, CGPoint *origin) 
         return kCGErrorNoneAvailable;
     if (origin != NULL)
         *origin = where;
+    return kCGErrorSuccess;
+}
+
+CGError _CGSDisplayGetLogicalFrameOffset(CGDirectDisplayID display, CGPoint *offset) {
+    CGDirectDisplayID logical;
+    CGSize size;
+    CGPoint where;
+    if (!copyLogicalScreen(&logical, &size, &where) || logical != display)
+        return kCGErrorNoneAvailable;
+    BOOL connected;
+    NSArray<CGSScreen *> *screens = windowSystemScreens(&connected);
+    if ([screens count] == 0)
+        return kCGErrorInvalidConnection;
+    CGRect real = [[screens objectAtIndex: 0] bounds];
+    if (offset != NULL)
+        *offset = CGPointMake(where.x - real.origin.x, real.origin.y + real.size.height - (where.y + size.height));
     return kCGErrorSuccess;
 }
 
@@ -1587,6 +1606,8 @@ typedef struct {
     size_t shownRowBytes;   // the row size of shadow
     uint32_t shownDepth;
     CFRunLoopTimerRef timer;
+    unsigned quietPasses;   // passes of the timer in a row that found nothing to show
+    BOOL idlePresenter;     // the timer runs at the idle rate (see presenterAdapt)
     CGSWindow *window;
     BOOL windowCaptured;    // which kind of window the one above is
     BOOL windowShown;
@@ -1598,6 +1619,11 @@ typedef struct {
     size_t reportedLength;
     size_t reportedRowBytes;
     uint32_t reportedDepth;
+    // How often the block was found written (framebufferWrites), and that count when the presenter and when the damage
+    // handler last compared the whole block
+    uint64_t writes;
+    uint64_t shownWrites;
+    uint64_t reportedWrites;
     unsigned modeWidth, modeHeight; // the size of the display that the last frame saw
 } DisplayFramebuffer;
 
@@ -1715,6 +1741,32 @@ static CGImageRef framebufferCreateImage(const uint8_t *backing, size_t width, C
 }
 
 
+// With the lock held: a count that changes when the block was written into since it was last asked, whatever made the write
+// (the program, the layers above, a host library), so that one who compared the block need not compare it again while the
+// count is the same. 0 when the system cannot tell (memory_written of elfcalls.h), and the block has to be compared.
+static uint64_t framebufferWrites(DisplayFramebuffer *entry) {
+    if (_elfcalls == NULL || _elfcalls->memory_written == NULL || entry->memory == NULL)
+        return 0;
+    int written = _elfcalls->memory_written(entry->memory, entry->length);
+    if (written < 0)
+        return 0;
+    if (written > 0 || entry->writes == 0)
+        entry->writes++;
+    return entry->writes;
+}
+
+// framebufferWrites of the display's block, for the layer that composes the screen in it (the classic Window Manager): it looks
+// for what the program wrote into the block only when the count has changed.
+__attribute__((visibility("default"))) uint64_t _CGSDisplayFramebufferWrites(CGDirectDisplayID display) {
+    uint64_t writes = 0;
+    pthread_mutex_lock(&gFramebufferLock);
+    DisplayFramebuffer *entry = framebufferEntry(display, NO);
+    if (entry != NULL)
+        writes = framebufferWrites(entry);
+    pthread_mutex_unlock(&gFramebufferLock);
+    return writes;
+}
+
 // With the lock held: the memory of the block, as large as one of the display's pixels at 32 bits needs, kept for the life of
 // the process (a larger mode needs a new block; the old one stays valid for code still using it).
 static BOOL framebufferEnsureMemory(DisplayFramebuffer *entry, size_t length) {
@@ -1730,16 +1782,70 @@ static BOOL framebufferEnsureMemory(DisplayFramebuffer *entry, size_t length) {
     return YES;
 }
 
+// How often the timer looks at the block: sixty times a second while the program draws, and four times a second after half a
+// second of passes that found nothing changed. Comparing the whole block costs more than anything else a program that waits for
+// its input does, so a program that is idle spends that on nothing; what it draws next is shown within a quarter of a second (and
+// at once when the layer that composes the screen says it drew, _CGSDisplayFramebufferTouched). GUESS: the half second and the
+// quarter second are chosen, no document gives them; the rate while the program draws is the one the timer always had.
+#define PRESENT_BUSY_INTERVAL (1.0 / 60.0)
+#define PRESENT_IDLE_INTERVAL (1.0 / 4.0)
+#define PRESENT_QUIET_PASSES 30
+
+// With the lock held: the timer of the entry, at the busy or the idle rate (an earlier one is taken away).
+static void framebufferStartTimer(DisplayFramebuffer *entry, BOOL idle) {
+    if (entry->timer != NULL) {
+        CFRunLoopTimerInvalidate(entry->timer);
+        CFRelease(entry->timer);
+        entry->timer = NULL;
+    }
+    CFTimeInterval interval = idle ? PRESENT_IDLE_INTERVAL : PRESENT_BUSY_INTERVAL;
+    CFRunLoopTimerContext context = {0, NULL, NULL, NULL, NULL};
+    context.info = (void *) (uintptr_t) entry->display;
+    entry->timer = CFRunLoopTimerCreate(kCFAllocatorDefault, CFAbsoluteTimeGetCurrent() + interval, interval, 0, 0,
+                                        presentFramebuffer, &context);
+    entry->idlePresenter = idle;
+    if (entry->timer != NULL)
+        CFRunLoopAddTimer(CFRunLoopGetMain(), entry->timer, kCFRunLoopCommonModes);
+}
+
 // With the lock held: starts the timer that shows the block, once.
 static void framebufferStartPresenter(DisplayFramebuffer *entry) {
     if (entry->timer != NULL)
         return;
-    CFRunLoopTimerContext context = {0, NULL, NULL, NULL, NULL};
-    context.info = (void *) (uintptr_t) entry->display;
-    entry->timer = CFRunLoopTimerCreate(kCFAllocatorDefault, CFAbsoluteTimeGetCurrent() + 1.0 / 60.0, 1.0 / 60.0, 0, 0,
-                                        presentFramebuffer, &context);
-    if (entry->timer != NULL)
-        CFRunLoopAddTimer(CFRunLoopGetMain(), entry->timer, kCFRunLoopCommonModes);
+    entry->quietPasses = 0;
+    framebufferStartTimer(entry, NO);
+}
+
+// After a pass of the timer: it goes to the idle rate once the passes find nothing, and back to the busy one with the first pass
+// that does.
+static void presenterAdapt(CGDirectDisplayID display, BOOL found) {
+    pthread_mutex_lock(&gFramebufferLock);
+    DisplayFramebuffer *entry = framebufferEntry(display, NO);
+    if (entry != NULL && entry->timer != NULL) {
+        if (found) {
+            entry->quietPasses = 0;
+        } else if (entry->quietPasses < PRESENT_QUIET_PASSES) {
+            entry->quietPasses++;
+        }
+        BOOL idle = entry->quietPasses >= PRESENT_QUIET_PASSES;
+        if (idle != entry->idlePresenter)
+            framebufferStartTimer(entry, idle);
+    }
+    pthread_mutex_unlock(&gFramebufferLock);
+}
+
+// The layer that composes the screen (the classic Window Manager) calls this when it wrote into the block: the timer looks at it
+// now, and runs at the busy rate while there is something to show.
+__attribute__((visibility("default"))) void _CGSDisplayFramebufferTouched(void) {
+    pthread_mutex_lock(&gFramebufferLock);
+    for (size_t i = 0; i < gFramebufferCount; i++) {
+        DisplayFramebuffer *entry = &gFramebuffers[i];
+        if (entry->timer != NULL && entry->idlePresenter) {
+            entry->quietPasses = 0;
+            CFRunLoopTimerSetNextFireDate(entry->timer, CFAbsoluteTimeGetCurrent());
+        }
+    }
+    pthread_mutex_unlock(&gFramebufferLock);
 }
 
 void *CGDisplayBaseAddress(CGDirectDisplayID display) {
@@ -2057,8 +2163,15 @@ static void framebufferReportDamage(CGDirectDisplayID display, CGRect area) {
         entry->reportedLength = entry->reported != NULL && entry->snapshot != NULL ? entry->length : 0;
         entry->reportedRowBytes = rowBytes;
         entry->reportedDepth = depth;
+        entry->reportedWrites = 0;
     }
     if (entry->reportedLength == 0) {
+        pthread_mutex_unlock(&gFramebufferLock);
+        return;
+    }
+    // nothing was written since the whole block was last reported: there is nothing to find in any part of it
+    uint64_t writes = framebufferWrites(entry);
+    if (writes != 0 && writes == entry->reportedWrites) {
         pthread_mutex_unlock(&gFramebufferLock);
         return;
     }
@@ -2096,6 +2209,9 @@ static void framebufferReportDamage(CGDirectDisplayID display, CGRect area) {
         if (first < dLeft) dLeft = first;
         if (last > dRight) dRight = last;
     }
+    BOOL whole = y0 == 0 && y1 >= height && b0 == 0 && b1 >= rowBytes;
+    if (whole && !(dBottom > dTop && dRight > dLeft))
+        entry->reportedWrites = writes;
     pthread_mutex_unlock(&gFramebufferLock);
     if (dBottom > dTop && dRight > dLeft) {
         pthread_mutex_lock(&reportLock);
@@ -2106,21 +2222,46 @@ static void framebufferReportDamage(CGDirectDisplayID display, CGRect area) {
         // what was compared is what the handler has been told about
         pthread_mutex_lock(&gFramebufferLock);
         entry = framebufferEntry(display, NO);
-        if (entry != NULL && entry->reported == reported && entry->snapshot == snapshot)
+        if (entry != NULL && entry->reported == reported && entry->snapshot == snapshot) {
             for (unsigned y = dTop; y < dBottom; y++)
                 memcpy(reported + (size_t) y * rowBytes + b0, snapshot + (size_t) y * rowBytes + b0, b1 - b0);
+            if (whole)
+                entry->reportedWrites = writes;
+        }
         pthread_mutex_unlock(&gFramebufferLock);
     }
 }
 
+// The size of the display's mode, for the timer. Building the mode costs round trips to the window system, which the timer would
+// make sixty times a second for as long as the process lives, so the size is kept for as long as the count of the changes of the
+// framebuffer (framebufferChanged: the mode, the depth, the memory, the screen window) says nothing changed.
+static void presenterModeSize(CGDirectDisplayID display, unsigned *width, unsigned *height) {
+    static struct {
+        CGDirectDisplayID display;
+        uint32_t generation;
+        unsigned width, height;
+        BOOL known;
+    } cache;
+    uint32_t generation = _CGSDisplayFramebufferGeneration();
+    if (!cache.known || cache.display != display || cache.generation != generation) {
+        NSDictionary *mode = legacyCurrentMode(display);
+        cache.width = [[mode objectForKey: @"kCGDisplayPixelsWide"] unsignedIntValue];
+        cache.height = [[mode objectForKey: @"kCGDisplayPixelsHigh"] unsignedIntValue];
+        cache.display = display;
+        cache.generation = generation;
+        cache.known = cache.width != 0 && cache.height != 0;
+    }
+    *width = cache.width;
+    *height = cache.height;
+}
+
 // The timer of the main run loop: shows what the program drew. The rows of the block that differ from the last frame are
 // converted (through the palette at 2, 4 and 8 bits) into the backing of the window, which shows the changed part.
-static void presentFramebuffer(CFRunLoopTimerRef timer, void *info) {
-    CGDirectDisplayID display = (CGDirectDisplayID) (uintptr_t) info;
+// Says whether it found something to show (or the window's state changed).
+static BOOL presentFramebufferPass(CGDirectDisplayID display) {
     NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
-    NSDictionary *mode = legacyCurrentMode(display);
-    unsigned width = [[mode objectForKey: @"kCGDisplayPixelsWide"] unsignedIntValue];
-    unsigned height = [[mode objectForKey: @"kCGDisplayPixelsHigh"] unsignedIntValue];
+    unsigned width, height;
+    presenterModeSize(display, &width, &height);
     BOOL captured = CGDisplayIsCaptured(display);
 
     pthread_mutex_lock(&gFramebufferLock);
@@ -2147,14 +2288,14 @@ static void presentFramebuffer(CFRunLoopTimerRef timer, void *info) {
             [own release];
         }
         [pool release];
-        return;
+        return NO;
     }
     uint32_t blockDepth = entry != NULL && entry->depth != 0 ? entry->depth : 32;
     if (entry == NULL || entry->memory == NULL || width == 0 || height == 0 ||
         framebufferRowBytes(width, blockDepth) * height > entry->length) {
         pthread_mutex_unlock(&gFramebufferLock);
         [pool release];
-        return;
+        return NO;
     }
     uint32_t depth = entry->depth != 0 ? entry->depth : 32;
     size_t rowBytes = framebufferRowBytes(width, depth);
@@ -2170,7 +2311,7 @@ static void presentFramebuffer(CFRunLoopTimerRef timer, void *info) {
     if (entry->shadow == NULL) {
         pthread_mutex_unlock(&gFramebufferLock);
         [pool release];
-        return;
+        return NO;
     }
     if (depth == 2 || depth == 4 || depth == 8)
         framebufferDefaultPalette(entry);
@@ -2187,8 +2328,12 @@ static void presentFramebuffer(CFRunLoopTimerRef timer, void *info) {
     uint8_t *shadow = entry->shadow;
     uint8_t *backing = [entry->backing mutableBytes];
     BOOL all = entry->repaint;
+    // asked before the comparison, so that a write made during it counts for the next one
+    uint64_t writes = framebufferWrites(entry);
+    BOOL unwritten = !all && writes != 0 && writes == entry->shownWrites;
+    entry->shownWrites = writes;
     unsigned top = height, bottom = 0, left = width, right = 0;
-    for (unsigned y = 0; y < height; y++) {
+    for (unsigned y = 0; y < height && !unwritten; y++) {
         const uint8_t *row = memory + (size_t) y * rowBytes;
         uint8_t *shown = shadow + (size_t) y * rowBytes;
         unsigned first = 0, last = width;
@@ -2236,7 +2381,7 @@ static void presentFramebuffer(CFRunLoopTimerRef timer, void *info) {
         }
         [screenWindow release];
         [pool release];
-        return;
+        return image != NULL;
     }
     CGSWindow *window = entry->window;
     // A 1-bit block that nothing was drawn in is a white screen, which is shown (a program that sets the 1-bit screen expects the
@@ -2246,7 +2391,7 @@ static void presentFramebuffer(CFRunLoopTimerRef timer, void *info) {
     if (!changed && !(window != nil && entry->windowCaptured != captured)) {
         pthread_mutex_unlock(&gFramebufferLock);
         [pool release];
-        return;
+        return NO;
     }
     if (window != nil && entry->windowCaptured != captured) {
         // The display was captured, or released: the window of the other kind shows the block.
@@ -2286,6 +2431,13 @@ static void presentFramebuffer(CFRunLoopTimerRef timer, void *info) {
     }
     [owner release];
     [pool release];
+    return YES;
+}
+
+static void presentFramebuffer(CFRunLoopTimerRef timer, void *info) {
+    CGDirectDisplayID display = (CGDirectDisplayID) (uintptr_t) info;
+    BOOL found = presentFramebufferPass(display);
+    presenterAdapt(display, found);
 }
 
 void *CGDisplayAddressForPosition(CGDirectDisplayID display, CGDisplayCoord x, CGDisplayCoord y) {
