@@ -920,6 +920,22 @@ static NSMutableArray *pendingOpenURLs = nil;
     return _keyWindow;
 }
 
+// The cursor that the most recent cursor update of a cursor rectangle (-[NSView addCursorRect:cursor:]) set.
+static NSCursor *cursorRectCursor = nil;
+
+// Private AppKit method that WebKit sends before it sets the cursor for the content under the pointer. Same answers
+// as macOS 26.7.3 (black box): nil until the pointer has entered a cursor rectangle, then that rectangle's cursor,
+// which stays after the pointer left the rectangle or the window.
+- (NSCursor *) _cursorRectCursor {
+    return cursorRectCursor;
+}
+
+- (void) _setCursorRectCursor: (NSCursor *) cursor {
+    [cursor retain];
+    [cursorRectCursor release];
+    cursorRectCursor = cursor;
+}
+
 - (void) _setKeyWindow: (NSWindow *) window {
     if (_keyWindow == window) {
         return;
@@ -1236,20 +1252,18 @@ static void invalidateSystemAppearance(void) {
         return;
     NSArray *windows = [[self windows] copy];
 
-    [self willChangeValueForKey: @"effectiveAppearance"];
-    for (NSWindow *window in windows) {
-        if ([window appearance] == nil)
-            [window willChangeValueForKey: @"effectiveAppearance"];
-    }
+    // The application's own effectiveAppearance observers are told through the dependency on appearance
+    // (+keyPathsForValuesAffectingEffectiveAppearance), so it is not announced a second time here.
+    // Windows that have an appearance of their own report it too (macOS 10.14.4 and 26.7.3 did for a window on screen).
+    for (NSWindow *window in windows)
+        [window willChangeValueForKey: @"effectiveAppearance"];
     appearance = [appearance retain];
     [_appearance release];
     _appearance = appearance;
-    [self didChangeValueForKey: @"effectiveAppearance"];
     for (NSWindow *window in windows) {
-        if ([window appearance] == nil) {
-            [window didChangeValueForKey: @"effectiveAppearance"];
+        [window didChangeValueForKey: @"effectiveAppearance"];
+        if ([window appearance] == nil)
             _propagateAppearanceChangeToView([window contentView]);
-        }
     }
     [windows release];
 }
@@ -2069,7 +2083,13 @@ static void applicationDelegateNotifications(NSDelegateNotification notes[16]) {
                 [self _setMainWindow: nil];
             }
 
+            // The list may hold the last reference, and releases it while
+            // the window is still in it. Keep the window alive until it is
+            // out: what its deallocation causes (focus changes, window
+            // updates) reads the list and must not find a dying window.
+            [check retain];
             [_windows removeObjectAtIndex: count];
+            [check release];
             [self _updateOcclusionState];
         }
     }
@@ -2772,6 +2792,10 @@ static BOOL activationInProgress;
 
 - (NSWindow *) modalWindow {
     return [[NS_EXTRA(NSApplication, self)->_modalStack lastObject] modalWindow];
+}
+
+- (BOOL) _isRunningModal {
+    return [NS_EXTRA(NSApplication, self)->_modalStack count] > 0;
 }
 
 - (NSModalSession) beginModalSessionForWindow: (NSWindow *) window {
@@ -3710,7 +3734,7 @@ int NSApplicationMain(int argc, const char *argv[]) {
 }
 
 void NSUpdateDynamicServices(void) {
-    NSUnimplementedFunction();
+    // No-op: Darling has no Services registry to rescan, and the function returns nothing.
 }
 
 BOOL NSPerformService(NSString *itemName, NSPasteboard *pasteboard) {
