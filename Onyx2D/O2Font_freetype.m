@@ -15,6 +15,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <pthread.h>
+#include <elfcalls.h>
 #import FT_TRUETYPE_TABLES_H
 #import FT_OUTLINE_H
 #import FT_ADVANCES_H
@@ -324,13 +325,35 @@ static BOOL addFontFile(FcConfig *config, NSString *path) {
     return FcConfigAppFontAddFile(config, (const FcChar8 *) [path UTF8String]) != FcFalse;
 }
 
-static void addAppFont(FcConfig *config, NSString *name) {
+static NSString *fontFileKey(NSString *path);
+
+static void addAppFont(FcConfig *config, NSString *name, NSMutableSet *seen) {
+    if ([name length] == 0)
+        return;
     NSString *path = [[NSBundle mainBundle] pathForResource: name ofType: nil];
     if (path == nil) {
         NSLog(@"Cannot find font %@ in resources", name);
         return;
     }
+    NSString *key = fontFileKey(path);
+    if (key != nil && [seen containsObject: key])
+        return;
+    if (key != nil)
+        [seen addObject: key];
     addFontFile(config, path);
+}
+
+// A string or an array of strings in Info.plist, each a font file path relative to the bundle's resources.
+static void addAppFontsListedUnderKey(FcConfig *config, NSString *key, NSMutableSet *seen) {
+    id listed = [[NSBundle mainBundle] objectForInfoDictionaryKey: key];
+    if ([listed isKindOfClass: [NSString class]]) {
+        addAppFont(config, listed, seen);
+    } else if ([listed isKindOfClass: [NSArray class]]) {
+        for (id path in listed) {
+            if ([path isKindOfClass: [NSString class]])
+                addAppFont(config, path, seen);
+        }
+    }
 }
 
 #ifdef DARLING
@@ -386,15 +409,10 @@ static void addSystemFontDirectory(FcConfig *config) {
 
 // The fonts the application's Info.plist names.
 static void addBundleFonts(FcConfig *config) {
-    id appFontsPath = [[NSBundle mainBundle]
-            objectForInfoDictionaryKey: @"ATSApplicationFontsPath"];
-    if ([appFontsPath isKindOfClass: [NSString class]]) {
-        addAppFont(config, appFontsPath);
-    } else if ([appFontsPath isKindOfClass: [NSArray class]]) {
-        for (NSString *path in appFontsPath) {
-            addAppFont(config, path);
-        }
-    }
+    NSMutableSet *seen = [[NSMutableSet alloc] init];
+    addAppFontsListedUnderKey(config, @"ATSApplicationFontsPath", seen);
+    addAppFontsListedUnderKey(config, @"UIAppFonts", seen);
+    [seen release];
 }
 
 static FcConfig *createFontConfig(void) {
@@ -410,7 +428,8 @@ static FcConfig *createFontConfig(void) {
     fontConfig = FcInitLoadConfigAndFonts();
 #endif
 
-    addBundleFonts(fontConfig);
+    if (fontConfig != NULL)
+        addBundleFonts(fontConfig);
 
     return fontConfig;
 }
@@ -1849,7 +1868,8 @@ static int outlineCubicTo(const FT_Vector *control1, const FT_Vector *control2, 
             return NULL;
 
         O2FontOutlineBuilder builder = {O2PathCreateMutable(), matrix, NO};
-        const FT_Outline_Funcs funcs = {outlineMoveTo, outlineLineTo, outlineConicTo, outlineCubicTo, 0, 0};
+        const FT_Outline_Funcs funcs = {ELFCALLS_STRIP(outlineMoveTo), ELFCALLS_STRIP(outlineLineTo),
+                                        ELFCALLS_STRIP(outlineConicTo), ELFCALLS_STRIP(outlineCubicTo), 0, 0};
 
         if (FT_Outline_Decompose(&_face->glyph->outline, &funcs, &builder) != 0) {
             O2PathRelease(builder.path);
