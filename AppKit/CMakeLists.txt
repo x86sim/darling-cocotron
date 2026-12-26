@@ -540,7 +540,6 @@ set(AppKit_sources
 	NSPressGestureRecognizer.m
 	NSGridView.m
 	NSHaptics.m
-	NSDataAsset.m
 	NSSwitch.m
 	NSBackgroundExtensionView.m
 	NSStepperTouchBarItem.m
@@ -777,6 +776,8 @@ add_separated_framework(AppKit
 		UniformTypeIdentifiers
 		HIToolbox
 		compression
+		# asset catalogs (Assets.car) are read by CoreUI's CUICatalog
+		CoreUI
 		UIFoundation
 		dbus
 		DiskArbitration
