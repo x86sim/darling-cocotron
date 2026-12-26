@@ -41,6 +41,7 @@
 
 NSString *const kCARendererColorSpace = @"kCARendererColorSpace";
 NSString *const kCARendererMetalCommandQueue = @"kCARendererMetalCommandQueue";
+NSString *const kCARendererClearsDestination = @"kCARendererClearsDestination";
 
 // The order of the positions of sublayers (NSNumbers) by depth; the context is the depths. The array position is the
 // tie-break.
@@ -2786,9 +2787,9 @@ static NSArray *sublayersBackToFront(CALayer *layer, CFTimeInterval currentTime)
     // A masking layer clips its contents and its sublayers to its bounds. A
     // transform layer renders only its sublayers and does not mask.
     BOOL isTransformLayer = [layer isKindOfClass: [CATransformLayer class]];
-    BOOL masks = layer.masksToBounds && !isTransformLayer;
+    BOOL masks = [layer _clipsContents] && !isTransformLayer;
     CGFloat cornerRadius = interpolateFloatInLayerKey(layer, @"cornerRadius", hasAnims,
-                                                      layer.cornerRadius, currentTime);
+                                                      [layer _renderedCornerRadius], currentTime);
     CARendererClip saved = *clip;
     CARendererOffscreen offscreen;
     BOOL rounded = NO;
@@ -2988,7 +2989,7 @@ static CGRect drawnExtentOfLayer(CALayer *layer, CATransform3D superlayerToRoot,
     }
 
     // The sublayers of a masking layer show only inside its bounds.
-    if (layer.masksToBounds)
+    if ([layer _clipsContents])
         return extent;
 
     // Sublayers are positioned relative to the bounds origin, and the
