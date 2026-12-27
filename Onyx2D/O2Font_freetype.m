@@ -636,6 +636,17 @@ NSArray *O2FontCopyDisabledFontFilesNamed(NSString *postScriptName) {
     return paths;
 }
 
+int O2FontRegistrationScopeOfFontFile(NSString *path) {
+    @synchronized([O2Font_freetype class]) {
+        // Most processes register no font; the key needs the file system.
+        if ([registeredFontFiles count] == 0)
+            return 0;
+        NSString *key = fontFileKey(path);
+        NSArray *record = key == nil ? nil : [registeredFontFiles objectForKey: key];
+        return record == nil || [[record objectAtIndex: 2] boolValue] ? 0 : [[record objectAtIndex: 1] intValue];
+    }
+}
+
 int O2FontScopeOfFontFile(NSString *path) {
     NSString *key = fontFileKey(path);
     if (key == nil)
@@ -764,7 +775,9 @@ static double normalizedWeightOfFace(int weight) {
     if (weight <= points[0].fontconfig)
         return points[0].normalized;
     for (int i = 1; i < count; i++) {
-        if (weight <= points[i].fontconfig) {
+        if (weight == points[i].fontconfig) // exactly the weight that the font itself has
+            return points[i].normalized;
+        if (weight < points[i].fontconfig) {
             double span = points[i].fontconfig - points[i - 1].fontconfig;
             return points[i - 1].normalized +
                    (points[i].normalized - points[i - 1].normalized) *
@@ -957,6 +970,35 @@ static NSString *standardFamilyPattern(NSString *name, NSString **canonicalName)
             return [NSString stringWithFormat: @"%@,%s%s", candidate, standardFamilies[i].sameWidths,
                                                standardFamilies[i].generic];
         }
+    }
+    return nil;
+}
+
+// The same for the PostScript name of a face of such a family, as "TimesNewRomanPS-BoldMT": the family's pattern with the
+// style that follows the hyphen. Nil for any other name.
+static NSString *standardFacePattern(NSString *name) {
+    NSArray *parts = [[name uppercaseString] componentsSeparatedByString: @"-"];
+    NSString *base = [parts objectAtIndex: 0], *style = [parts count] > 1 ? [parts objectAtIndex: 1] : @"";
+    if ([base hasPrefix: @"."])
+        return nil;
+    if ([base hasSuffix: @"MT"])
+        base = [base substringToIndex: [base length] - 2];
+    if ([base hasSuffix: @"PS"])
+        base = [base substringToIndex: [base length] - 2];
+    for (size_t i = 0; i < sizeof(standardFamilies) / sizeof(standardFamilies[0]); i++) {
+        NSString *family = [NSString stringWithUTF8String: standardFamilies[i].family];
+        if ([[family stringByReplacingOccurrencesOfString: @" " withString: @""] caseInsensitiveCompare: base] != NSOrderedSame)
+            continue;
+        static const char *const styles[][2] = {
+            { "BOLD", ":bold" },     { "BLACK", ":black" },    { "MEDIUM", ":medium" },
+            { "LIGHT", ":light" },   { "ITALIC", ":italic" },  { "OBLIQUE", ":italic" },
+        };
+        NSString *pattern = standardFamilyPattern(family, NULL);
+        for (size_t k = 0; k < sizeof(styles) / sizeof(styles[0]); k++) {
+            if ([style rangeOfString: [NSString stringWithUTF8String: styles[k][0]]].location != NSNotFound)
+                pattern = [pattern stringByAppendingFormat: @"%s", styles[k][1]];
+        }
+        return pattern;
     }
     return nil;
 }
@@ -1435,6 +1477,8 @@ static NSString *resolveFontFile(Class cls, NSString *name, int *faceIndex) {
         NSString *baseName = colon.location != NSNotFound ? [name substringToIndex: colon.location] : name;
         NSString *suffix = colon.location != NSNotFound ? [name substringFromIndex: colon.location] : @"";
         NSString *standard = standardFamilyPattern(baseName, NULL);
+        if (standard == nil)
+            standard = standardFacePattern(baseName);
         // QUIRK: the name ".AppleSystemUIFontBold" (exactly, case-sensitive) resolves to the bold face of the family of the
         // ".AppleSystemUIFont" table entry, and the font keeps that name. Not documented. Evidence: black-box observation
         // on macOS 26.7.3 and 10.14.4 (x86_64 and i386): the name gives a bold font named ".AppleSystemUIFontBold" that
@@ -2498,7 +2542,11 @@ O2FreeTypeCachedGlyph *O2FontFreeTypeRasterizeGlyphLocked(
     FT_Vector delta = { (FT_Pos)(subpixelIndex * 64 / subpixelSteps), 0 };
     FT_Set_Transform(self->_face, &ftMatrix, &delta);
 
-    FT_Int32 loadFlags = O2FONT_GLYPH_LOAD_FLAGS |
+    // A one-bit glyph is hinted for one bit. Unhinted, a stroke thinner than a
+    // pixel that falls between pixel centres is not drawn, such as the crossbar
+    // of a small "t", which macOS draws
+    FT_Int32 loadFlags = (antialiased ? O2FONT_GLYPH_LOAD_FLAGS
+                                      : FT_LOAD_TARGET_MONO) |
                          (FT_IS_SCALABLE(self->_face) ? FT_LOAD_NO_BITMAP : 0);
     FT_Error error = FT_Load_Glyph(self->_face, glyph, loadFlags);
     if (error == 0 && smoothing > 0 &&

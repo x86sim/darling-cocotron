@@ -236,6 +236,9 @@ static NSMutableSet *relatedObjects(id value) {
     [[object managedObjectContext] _noteSnapshotEvents: NSSnapshotEventUndoUpdate of: object];
     [object setValue: (value == [NSNull null] ? nil : value) forKey: [change objectForKey: @"key"]];
     [[object managedObjectContext] _objectDidChangeThroughUndo: object];
+    // reported also when it equals the saved state again, as macOS 26.7.3 sends objectWillChange
+    if ([[object managedObjectContext] objectRegisteredForID: [object objectID]] == object)
+        [[object managedObjectContext] _reportUpdatedByUndo: [NSSet setWithObject: object]];
 }
 
 // Undo and redo take back what one side of a relationship gained and lost, so what it got since by other means stays
@@ -1550,8 +1553,12 @@ static void takeRelated(void *argument) {
     [_pendingInserted removeAllObjects]; [_pendingUpdated removeAllObjects]; [_pendingDeleted removeAllObjects];
     _hasChanges = NO;
     [_undoManager removeAllActionsWithTarget: _undoTarget];
-    for (NSManagedObject *object in changed)
+    for (NSManagedObject *object in changed) {
         [object awakeFromSnapshotEvents: NSSnapshotEventRollback];
+        // no change notification is posted here, and macOS 26.7.3 sends objectWillChange
+        if ([object respondsToSelector: @selector(_darlingSendObjectWillChange)])
+            [object _darlingSendObjectWillChange];
+    }
 }
 
 - (NSAtomicStoreCacheNode *) _cacheNodeForObjectID:
@@ -1739,7 +1746,7 @@ static BOOL fetchCovers(NSFetchRequest *request, NSEntityDescription *requested,
     if (!requestedEntity) requestedEntity = [[[[self _coordinator] managedObjectModel] entitiesByName] objectForKey:[fetchRequest entityName]];
     BOOL supported = requestedEntity && [[[[self _coordinator] managedObjectModel] entities] containsObject:requestedEntity] &&
         // As documented, propertiesToFetch and returnsDistinctResults apply to dictionary results only, and prefetching
-        // relationships only saves faulting later: for managed objects all three leave the result as it is.
+        // relationships only saves faulting later: for managed objects all three leave the objects as they are.
         [fetchRequest includesPendingChanges];
     for (NSSortDescriptor *descriptor in [fetchRequest sortDescriptors]) {
         NSAttributeDescription *attribute = [[requestedEntity attributesByName] objectForKey:[descriptor key]];
@@ -1868,6 +1875,10 @@ static BOOL fetchCovers(NSFetchRequest *request, NSEntityDescription *requested,
         [result removeObjectsInRange: NSMakeRange(fetchLimit, [result count] - fetchLimit)];
     }
 
+    // the sets named here are no faults, as on macOS; later steps of a key path are left to their first use
+    for (NSString *path in [fetchRequest relationshipKeyPathsForPrefetching])
+        [result makeObjectsPerformSelector: @selector(_usedIDsForKey:)
+                                withObject: [[path componentsSeparatedByString: @"."] objectAtIndex: 0]];
     return result;
 }
 
