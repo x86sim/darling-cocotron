@@ -22,6 +22,7 @@
 #import <AppKit/NSSplitViewItem.h>
 #import <objc/runtime.h>
 #include <float.h>
+#import "NSStubForwarding-Private.h"
 
 // Value observed on macOS 26.1 (black-box probe of the public constants): -FLT_MAX stored as a double.
 const CGFloat NSSplitViewControllerAutomaticDimension = -FLT_MAX;
@@ -46,6 +47,7 @@ const CGFloat NSSplitViewControllerAutomaticDimension = -FLT_MAX;
 @end
 
 static const char applyingLimitsKey;
+static const char keepsLastDividerKey;
 
 @implementation NSSplitViewController
 
@@ -138,6 +140,28 @@ static const char applyingLimitsKey;
     if (nextItem != nil && [nextItem minimumThickness] >= 0)
         result = MIN(result, start + length0 + length1 - [nextItem minimumThickness]);
     return result;
+}
+
+// QUIRK: a thin divider may be hidden where no pane is left on one side of it, the last one only while
+// hidesLastDivider (YES by default) is set; other divider styles are never hidden. Tier 2 (black-box),
+// macOS 26. Test: tests/appkit-split-view-private-messages.m
+- (BOOL) splitView: (NSSplitView *) splitView shouldHideDividerAtIndex: (int) index {
+    if ([splitView dividerStyle] != NSSplitViewDividerStyleThin)
+        return NO;
+    return index + 2 < (int) [[splitView arrangedSubviews] count] || [self hidesLastDivider];
+}
+
+- (BOOL) hidesLastDivider {
+    return ![objc_getAssociatedObject(self, &keepsLastDividerKey) boolValue];
+}
+
+- (void) setHidesLastDivider: (BOOL) flag {
+    if (flag == [self hidesLastDivider])
+        return;
+    objc_setAssociatedObject(self, &keepsLastDividerKey, flag ? nil : [NSNumber numberWithBool: YES],
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [_splitView adjustSubviews];
+    [_splitView setNeedsUpdateConstraints: YES];
 }
 
 // The split view asks its delegate for an additional grabbable rectangle of a divider; the controller has none. Defined so that the
@@ -284,6 +308,9 @@ static const char applyingLimitsKey;
                     format: @"-[%@ %@] invalid item %@ or index %ld",
                             [self class], NSStringFromSelector(_cmd), item,
                             (long) index];
+    // As for a child that is added again, which includes another item for the same controller.
+    if ([self splitViewItemForViewController: viewController] != nil)
+        return;
 
     [item retain];
     // Detach from a previous parent first, which may shift our own indices.
@@ -395,14 +422,6 @@ static NSString *const splitViewEdgeIdentifiers[4] = {
         [[self splitView] adjustSubviews];
 }
 
-- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
-{
-    return [NSMethodSignature signatureWithObjCTypes: "v@:"];
-}
-
-- (void)forwardInvocation:(NSInvocation *)anInvocation
-{
-    NSLog(@"Stub called: %@ in %@", NSStringFromSelector([anInvocation selector]), [self class]);
-}
+NS_STUB_FORWARDING
 
 @end

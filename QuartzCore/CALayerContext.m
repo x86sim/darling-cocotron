@@ -1,3 +1,5 @@
+#import "CARetire.h"
+#import <Foundation/NSAutoreleasePool.h>
 #import <Foundation/NSArray.h>
 #import <Foundation/NSString.h>
 #import <QuartzCore/CALayer.h>
@@ -443,33 +445,46 @@ static BOOL drawableSizes(CGSubWindow *subwindow, CGSize size, GLint *width,
         glOrtho(CGRectGetMinX(rect), CGRectGetMaxX(rect),
                 CGRectGetMinY(rect), CGRectGetMaxY(rect), -1, 1);
 
-    GLsizei i = 0;
-    NSUInteger deleteCount = [_deleteTextureIds count];
-    GLuint deleteIds[deleteCount];
+    NSArray *deleted;
+    @synchronized(_deleteTextureIds) {
+        deleted = [[_deleteTextureIds copy] autorelease];
+        [_deleteTextureIds removeAllObjects];
+    }
+    NSUInteger deleteCount = [deleted count];
+    if (deleteCount > 0) {
+        GLuint deleteIds[deleteCount];
+        GLsizei i = 0;
 
-    for (NSNumber *number in _deleteTextureIds)
-        deleteIds[i++] = [number unsignedIntValue];
-
-    if (i > 0)
+        for (NSNumber *number in deleted)
+            deleteIds[i++] = [number unsignedIntValue];
         glDeleteTextures(i, deleteIds);
-
-    [_deleteTextureIds removeAllObjects];
+    }
 
     [self prepareMetalLayersInLayerTree: layer];
 
     // A subwindow that cannot blend with its parent supplies what is beneath it.
-    // One that can (no backdrop) is cleared to transparent, so the window shows
-    // through where the layers leave it uncovered or partly transparent.
+    // The frame starts transparent also with a backdrop: that of a window that is
+    // not opaque has transparent parts, and what is behind the window shows there.
     CGImageRef backdrop = [_subwindow createBackdropImage];
     [_renderer _setBackdropImage: backdrop];
-    if (backdrop == NULL)
-        [_renderer _setClearsToTransparent: YES];
+    [_renderer _setClearsToTransparent: YES];
     CGImageRelease(backdrop);
 
     [_renderer render];
 }
 
 - (void) render {
+    const uint64_t frame = CAFrameBegin();
+    @try {
+        NSAutoreleasePool *pool = [NSAutoreleasePool new];
+        [self _renderFrame];
+        [pool drain];
+    } @finally {
+        CAFrameEnd(frame);
+    }
+}
+
+- (void) _renderFrame {
     [self updateDrawable];
     // Without a window surface, attaching would leave the context without a
     // drawable and the tree would be drawn into nothing.
@@ -478,11 +493,7 @@ static BOOL drawableSizes(CGSubWindow *subwindow, CGSize size, GLint *width,
     [self renderLayer: _layer];
 }
 
-static BOOL layerTreeNeedsAnotherFrame(CALayer *layer) {
-    if (layer == nil)
-        return NO;
-    if ([layer _hasActiveAnimations])
-        return YES;
+BOOL CALayerWantsEveryFrame(CALayer *layer) {
     // A Metal layer's frames arrive as presents from the app rather than as
     // layer-tree mutations, so the tree stays animation-free between them and the
     // animation check alone stops the timer after every present, costing a fresh
@@ -494,8 +505,14 @@ static BOOL layerTreeNeedsAnotherFrame(CALayer *layer) {
 #endif /* __ppc__ */
     // An asynchronous OpenGL layer is asked for a new frame every tick; a
     // synchronous one only draws after -setNeedsDisplay, which starts the timer.
-    if ([layer isKindOfClass: [CAOpenGLLayer class]] &&
-        [(CAOpenGLLayer *) layer isAsynchronous])
+    return [layer isKindOfClass: [CAOpenGLLayer class]] &&
+           [(CAOpenGLLayer *) layer isAsynchronous];
+}
+
+static BOOL layerTreeNeedsAnotherFrame(CALayer *layer) {
+    if (layer == nil)
+        return NO;
+    if ([layer _hasActiveAnimations] || CALayerWantsEveryFrame(layer))
         return YES;
     CALayer *mask = [layer mask];
     if (mask != nil && mask != layer && layerTreeNeedsAnotherFrame(mask))
@@ -526,7 +543,19 @@ static BOOL layerTreeNeedsAnotherFrame(CALayer *layer) {
     return YES;
 }
 
+// The walks over the tree here read it like a frame does.
 - (void) timer: (NSTimer *) timer {
+    const uint64_t frame = CAFrameBegin();
+    @try {
+        NSAutoreleasePool *pool = [NSAutoreleasePool new];
+        [self _timerFired];
+        [pool drain];
+    } @finally {
+        CAFrameEnd(frame);
+    }
+}
+
+- (void) _timerFired {
     // Nothing is drawn or presented for a hidden context; showing it again
     // starts the timer.
     if (_hidden) {
@@ -540,9 +569,11 @@ static BOOL layerTreeNeedsAnotherFrame(CALayer *layer) {
     _renderRequested = NO;
     [_renderer beginFrameAtTime: CACurrentMediaTime() timeStamp: NULL];
 
-    [self render];
-
-    [_renderer endFrame];
+    @try {
+        [self render];
+    } @finally {
+        [_renderer endFrame];
+    }
 
     // Animation frames aren't part of a view display pass, so present them here.
     [self flush];
@@ -588,8 +619,12 @@ static BOOL layerTreeNeedsAnotherFrame(CALayer *layer) {
 }
 
 - (void) deleteTextureId: (NSNumber *) textureId {
-    if (textureId != nil)
+    if (textureId == nil)
+        return;
+    // also called by a thread that takes a layer out of the tree
+    @synchronized(_deleteTextureIds) {
         [_deleteTextureIds addObject: textureId];
+    }
 }
 
 // The swap interval the Metal layers in a tree ask for: 1 if any of them has

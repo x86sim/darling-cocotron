@@ -35,7 +35,6 @@ CG_FAIL_LOUD(CGPSContextCreate)                    // ColorSync Utility
 CG_FAIL_LOUD(CGPSConverterConvertFromURLToURL)     // ColorSync Utility
 
 // The window server (CGS) calls QuickTime Player, TV and ColorSync Utility import.
-CG_FAIL_LOUD(CGSRemoveConnectionNotifyProc)
 CG_FAIL_LOUD(CGSSpaceCreate)
 CG_FAIL_LOUD(CGSSpaceDestroy)
 CG_FAIL_LOUD(CGSSpaceSetAbsoluteLevel)
@@ -69,7 +68,6 @@ CG_FAIL_LOUD(CGColorSpaceCopyColorSyncProfile)
 CG_FAIL_LOUD(CGColorSpaceGetProcessColorModel)
 CG_FAIL_LOUD(CGColorSpaceConcatenate)
 CG_FAIL_LOUD(CGImageCreateCopyWithRenderingIntent)
-CG_FAIL_LOUD(CGEventSetWindowLocation)
 CG_FAIL_LOUD(CGPDFDocumentCopyOutputIntents)
 CG_FAIL_LOUD(CGSDisableUpdateToken)                // Calendar
 CG_FAIL_LOUD(CGSReenableUpdateToken)               // Calendar
@@ -82,6 +80,15 @@ CG_FAIL_LOUD(CGGlyphBuilderLockBitmaps)
 CG_FAIL_LOUD(CGGlyphBuilderUnlockBitmaps)
 CG_FAIL_LOUD(CGGlyphBuilderRelease)
 CG_FAIL_LOUD(CGFontRenderingGetCustomAntialiasingStyle)
+
+// Private color and image functions that Xcode imports.
+CG_FAIL_LOUD(CGColorConversionInfoIterateFunctionsWithCallbacks)
+CG_FAIL_LOUD(CGColorMatrixGetMatrix)
+CG_FAIL_LOUD(CGColorTRCGetFunction)
+CG_FAIL_LOUD(CGColorTRCGetGammaID)
+CG_FAIL_LOUD(CGColorTransformConvertData)
+CG_FAIL_LOUD(CGImageGetImageProvider)
+CG_FAIL_LOUD(CGImageProviderCopyIOSurface)
 
 // Private CGS/CPS functions imported by Terminal at launch.
 CG_FAIL_LOUD(CGSSetSecureEventInput)

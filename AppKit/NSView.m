@@ -39,6 +39,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 #import <AppKit/NSPrintOperation.h>
 #import <AppKit/NSRaise.h>
 #import <AppKit/NSScrollView.h>
+#import <AppKit/NSShadow.h>
 #import <AppKit/NSText.h>
 #import <AppKit/NSTrackingArea.h>
 #import <AppKit/NSAnimatorProxy.h>
@@ -148,11 +149,18 @@ static void invalidateTransform(NSView *self);
     // test: appkit-window-display-link).
     _owner = [[NSHashTable weakObjectsHashTable] retain];
     [_owner addObject:owner];
+    if ([owner isKindOfClass:[NSScreen class]])
+        _screen = [owner retain];
     _target = [target retain];
     _selector = selector;
     return self;
 }
 - (void)frame:(CADisplayLink *)link {
+    if (_screen != nil) {
+        if (_target != nil && _selector != NULL && [_target respondsToSelector:_selector])
+            ((void (*)(id, SEL, id))objc_msgSend)(_target, _selector, link);
+        return;
+    }
     id owner = [_owner anyObject];
     BOOL isView = [owner isKindOfClass:[NSView class]];
     NSWindow *window = isView ? [owner window] : owner;
@@ -164,6 +172,8 @@ static void invalidateTransform(NSView *self);
 // The refresh rate of the screen the owner's window is on (the main screen
 // while it has none), in Hz.
 - (double)refreshRate {
+    if (_screen != nil)
+        return 1.0 / [_screen minimumRefreshInterval];
     // The provider runs while the link is scheduled, possibly right before the
     // caller drops its last reference to the owner. Keep the autoreleased owner
     // from outliving that release.
@@ -190,6 +200,7 @@ static void invalidateTransform(NSView *self);
 }
 - (void)dealloc {
     [_owner release];
+    [_screen release];
     [_target release];
     [super dealloc];
 }
@@ -267,6 +278,8 @@ static void layoutInputsChanged(NSView *self);
 - (void) _removeFromSuperviewSendingMoveHooks: (BOOL) moveHooks;
 - (CGFloat) _printScaleOfOperation: (NSPrintOperation *) operation;
 - (void) _dragImage: (NSImage *) image atWindowLocation: (NSPoint) location offset: (NSSize) offset event: (NSEvent *) event pasteboard: (NSPasteboard *) pasteboard source: (id) source slideBack: (BOOL) slideBack;
+- (NSRect) _textOverhangRect;
+- (void) _invalidateTextOverhang;
 @end
 
 // The view is the delegate of the backing layer it makes. The conformance is declared here and not by the public
@@ -339,6 +352,14 @@ NS_EXTRA_SYNTHESIZE_RETAIN(NSView, appearance, _appearance, NSAppearance *, appe
 - (void) setWantsBestResolutionOpenGLSurface: (BOOL) value {
     NS_EXTRA(NSView, self)->_wantsBestResolutionOpenGLSurface = value;
     NS_EXTRA(NSView, self)->_wantsBestResolutionOpenGLSurfaceSet = YES;
+}
+
+- (BOOL) wantsExtendedDynamicRangeOpenGLSurface {
+    return NS_EXTRA(NSView, self)->_wantsExtendedDynamicRangeOpenGLSurface;
+}
+
+- (void) setWantsExtendedDynamicRangeOpenGLSurface: (BOOL) value {
+    NS_EXTRA(NSView, self)->_wantsExtendedDynamicRangeOpenGLSurface = value;
 }
 
 static void configureLayerMask(NSView *self);
@@ -504,6 +525,8 @@ typedef struct __VFlags {
         [coder encodeObject: NS_EXTRA(NSView, self)->_contentFilters forKey: @"NSViewContentFilters"];
         [coder encodeBool: NS_EXTRA(NSView, self)->_wantsBestResolutionOpenGLSurface
                    forKey: @"NSViewWantsBestResolutionOpenGLSurface"];
+        [coder encodeBool: NS_EXTRA(NSView, self)->_wantsExtendedDynamicRangeOpenGLSurface
+                   forKey: @"NSViewWantsExtendedDynamicRangeOpenGLSurface"];
 
         // Auto Layout state, under the keys nibs use: a flag for views laid out by constraints,
         // the constraints that were set up in Interface Builder (the others are rebuilt by code),
@@ -651,6 +674,9 @@ static id viewOfLayoutItem(id item) {
                 decodeBoolForKey: @"NSViewWantsBestResolutionOpenGLSurface"];
         NS_EXTRA(NSView, self)->_wantsBestResolutionOpenGLSurfaceSet = YES;
     }
+    if ([keyed containsValueForKey: @"NSViewWantsExtendedDynamicRangeOpenGLSurface"])
+        NS_EXTRA(NSView, self)->_wantsExtendedDynamicRangeOpenGLSurface = [keyed
+                decodeBoolForKey: @"NSViewWantsExtendedDynamicRangeOpenGLSurface"];
 
     if ([keyed containsValueForKey: @"NSNextKeyView"])
         [self setNextKeyView: [keyed decodeObjectForKey: @"NSNextKeyView"]];
@@ -684,6 +710,12 @@ static id viewOfLayoutItem(id item) {
 
     if ([keyed containsValueForKey: @"NSViewCanDrawConcurrently"])
         [self setCanDrawConcurrently: [keyed decodeBoolForKey: @"NSViewCanDrawConcurrently"]];
+}
+
+// A new view has no link to clear. Clearing it would ask the window, and an archive can hold another object in its place.
+static void setDecodedNextKeyView(NSView *self, NSView *next) {
+    if (next != nil)
+        [self setNextKeyView: next];
 }
 
 - initWithCoder: (NSCoder *) coder {
@@ -849,7 +881,7 @@ static id viewOfLayoutItem(id item) {
 
             if (version >= 25) {
                 [coder decodeValuesOfObjCTypes: "c", &flags5];
-                [self setNextKeyView: [coder decodeObject]];
+                setDecodedNextKeyView(self, [coder decodeObject]);
                 // A second object follows the next key view; macOS keeps it
                 // in a place that is not visible through the public API.
                 [coder decodeObject];
@@ -878,7 +910,7 @@ static id viewOfLayoutItem(id item) {
 
             _superview = [coder decodeObject];
             _window = [coder decodeObject];
-            [self setNextKeyView: [coder decodeObject]];
+            setDecodedNextKeyView(self, [coder decodeObject]);
             [coder decodeObject];
         }
 
@@ -1207,6 +1239,22 @@ static void configureLayerMask(NSView *self) {
     if ([mask layer] == nil)
         [mask setWantsLayer: YES];
     [self->_layer setMask: [mask layer]];
+}
+
+// Gives the layer the shadow of the view, or none. The offset is used as it is in a flipped view too.
+// Observed on macOS 26.7.3, like when this is done (tier 2). Test: tests/appkit-view-shadow.m
+static void configureLayerShadow(NSView *self) {
+    NSShadow *shadow = NS_EXTRA(NSView, self)->_shadow;
+
+    [CATransaction begin];
+    [CATransaction setDisableActions: YES];
+    [self->_layer setShadowOpacity: shadow != nil ? 1 : 0];
+    if (shadow != nil) {
+        [self->_layer setShadowRadius: [shadow shadowBlurRadius]];
+        [self->_layer setShadowOffset: [shadow shadowOffset]];
+        [self->_layer setShadowColor: [[shadow shadowColor] CGColor]];
+    }
+    [CATransaction commit];
 }
 
 static inline void configureLayerGeometry(NSView *self) {
@@ -1550,22 +1598,23 @@ static inline void buildTransformsIfNeeded(NSView *self) {
 
     if (scale < 1)
         scale = 1;
-    rect = NSIntersectionRect(rect, [self bounds]);
     NSInteger width = (NSInteger) ceil(NSWidth(rect) * scale);
     NSInteger height = (NSInteger) ceil(NSHeight(rect) * scale);
 
     if (width <= 0 || height <= 0)
         return nil;
-    return [[[NSBitmapImageRep alloc] initWithBitmapDataPlanes: NULL
-                                                    pixelsWide: width
-                                                    pixelsHigh: height
-                                                 bitsPerSample: 8
-                                               samplesPerPixel: 4
-                                                      hasAlpha: YES
-                                                      isPlanar: NO
-                                                colorSpaceName: NSDeviceRGBColorSpace
-                                                   bytesPerRow: 0
-                                                  bitsPerPixel: 0] autorelease];
+    NSBitmapImageRep *rep = [[[NSBitmapImageRep alloc] initWithBitmapDataPlanes: NULL
+                                                                     pixelsWide: width
+                                                                     pixelsHigh: height
+                                                                  bitsPerSample: 8
+                                                                samplesPerPixel: 4
+                                                                       hasAlpha: YES
+                                                                       isPlanar: NO
+                                                                 colorSpaceName: NSDeviceRGBColorSpace
+                                                                    bytesPerRow: 0
+                                                                   bitsPerPixel: 0] autorelease];
+    [rep setSize: NSMakeSize(width / scale, height / scale)];
+    return rep;
 }
 
 // The view that a first responder stands for in focus ring drawing: the view itself, or the control that a field
@@ -1600,6 +1649,25 @@ static BOOL viewShowsFocusRing(NSView *view) {
     if (type == NSFocusRingTypeNone)
         return NO;
     return [view _focusRingShape] != nil || !NSIsEmptyRect([view focusRingMaskBounds]);
+}
+
+// The text of a label can reach past its bounds, where a font stands in for its own: the superview draws that part.
+static NSRect cachedTextOverhang(NSView *view) {
+    if (!NS_EXTRA(NSView, view)->_textOverhangKnown) {
+        NSView *superview = [view superview];
+        NSRect rect = superview != nil && ![view isHidden] ? [view _textOverhangRect] : NSZeroRect;
+        NS_EXTRA(NSView, view)->_textOverhang = NSIsEmptyRect(rect) ? NSZeroRect : [view convertRect: rect toView: superview];
+        NS_EXTRA(NSView, view)->_textOverhangKnown = YES;
+    }
+    return NS_EXTRA(NSView, view)->_textOverhang;
+}
+
+static BOOL anySubviewHasTextOverhang(NSView *view) {
+    for (NSView *child in [view subviews]) {
+        if (!NSIsEmptyRect(cachedTextOverhang(child)))
+            return YES;
+    }
+    return NO;
 }
 
 static BOOL anySubviewShowsFocusRing(NSView *view) {
@@ -1651,6 +1719,35 @@ static void drawSubviewFocusRings(NSView *view, CGContextRef port) {
     }
 }
 
+// Draws what subviews have of their text outside their bounds, over the subviews and in the superview's clip. Inside
+// its bounds a subview has drawn itself.
+static void drawSubviewTextOverhangs(NSView *view, CGContextRef port, NSRect rect) {
+    for (NSView *child in [view subviews]) {
+        NSRect overhang = cachedTextOverhang(child);
+        if (!NSIntersectsRect(overhang, rect))
+            continue;
+
+        NSGraphicsContext *context = [NSGraphicsContext graphicsContextWithGraphicsPort: port flipped: [child isFlipped]];
+
+        [NSGraphicsContext saveGraphicsState];
+        [NSGraphicsContext setCurrentContext: context];
+        CGContextSaveGState(port);
+        concatChildTransform(port, child, view);
+        CGContextBeginPath(port);
+        CGContextAddRect(port, [child convertRect: overhang fromView: view]);
+        CGContextAddRect(port, [child bounds]);
+        CGContextEOClip(port);
+        NSAppearance *previousAppearance = NSAppearanceBeginCurrentDrawing([child effectiveAppearance]);
+        @try {
+            [child drawRect: [child bounds]];
+        } @finally {
+            NSAppearanceEndCurrentDrawing(previousAppearance);
+        }
+        CGContextRestoreGState(port);
+        [NSGraphicsContext restoreGraphicsState];
+    }
+}
+
 // Draws the view and its visible subviews, in their own coordinates, into the
 // current CGContext. The context's origin is the view's bounds origin.
 static void drawViewTreeInContext(NSView *view, CGContextRef port, NSRect rect) {
@@ -1683,6 +1780,13 @@ static void drawViewTreeInContext(NSView *view, CGContextRef port, NSRect rect) 
         CGContextRestoreGState(port);
     }
 
+    if (anySubviewHasTextOverhang(view)) {
+        CGContextSaveGState(port);
+        CGContextClipToRect(port, rect);
+        drawSubviewTextOverhangs(view, port, rect);
+        CGContextRestoreGState(port);
+    }
+
     if (anySubviewShowsFocusRing(view)) {
         CGContextSaveGState(port);
         CGContextClipToRect(port, rect);
@@ -1694,11 +1798,13 @@ static void drawViewTreeInContext(NSView *view, CGContextRef port, NSRect rect) 
 // Renders the view hierarchy with the view's own drawing methods. Layer
 // content, and anything that draws through the window's graphics context
 // instead of the current one, is not captured.
+// The lower left corner of the rectangle goes to that of the bitmap, a point of the view to a point of the bitmap's
+// size. The bitmap keeps what the view does not paint (macOS 26.7.3; appkit-bitmap-size-in-points.m).
 - (void) cacheDisplayInRect: (NSRect) rect
            toBitmapImageRep: (NSBitmapImageRep *) imageRep
 {
-    rect = NSIntersectionRect(rect, [self bounds]);
-    if (imageRep == nil || NSIsEmptyRect(rect))
+    NSRect visible = NSIntersectionRect(rect, [self bounds]);
+    if (imageRep == nil || NSIsEmptyRect(visible))
         return;
 
     NSGraphicsContext *bitmapContext = [NSGraphicsContext graphicsContextWithBitmapImageRep: imageRep];
@@ -1711,18 +1817,13 @@ static void drawViewTreeInContext(NSView *view, CGContextRef port, NSRect rect) 
     // them out before drawing into the bitmap.
     [self layoutSubtreeIfNeeded];
 
-    CGFloat scaleX = (CGFloat) [imageRep pixelsWide] / NSWidth(rect);
-    CGFloat scaleY = (CGFloat) [imageRep pixelsHigh] / NSHeight(rect);
-
     CGContextSaveGState(port);
-    CGContextClearRect(port, CGRectMake(0, 0, [imageRep pixelsWide], [imageRep pixelsHigh]));
-    CGContextScaleCTM(port, scaleX, scaleY);
     if ([self isFlipped]) {
         CGContextTranslateCTM(port, 0, NSHeight(rect));
         CGContextScaleCTM(port, 1, -1);
     }
     CGContextTranslateCTM(port, -rect.origin.x, -rect.origin.y);
-    drawViewTreeInContext(self, port, rect);
+    drawViewTreeInContext(self, port, visible);
     CGContextRestoreGState(port);
 }
 
@@ -1787,6 +1888,7 @@ static void sendHiddenStateChange(NSView *view, BOOL hidden) {
         [_superview _didChangeHiddenStateOfSubview: self];
         [NSViewController _didPerformAppearanceTransitions: appearance];
     }
+    [self _invalidateTextOverhang];
 }
 
 - (void) _didChangeHiddenStateOfSubview: (NSView *) subview {
@@ -2365,16 +2467,20 @@ static void postFrameChange(NSView *self) {
     NSRect frame = _frame;
 
     frame.size = size;
-    if (applyFrame(self, frame))
+    if (applyFrame(self, frame)) {
+        [self _invalidateTextOverhang];
         postFrameChange(self);
+    }
 }
 
 - (void) setFrameOrigin: (NSPoint) origin {
     NSRect frame = _frame;
 
     frame.origin = origin;
-    if (applyFrame(self, frame))
+    if (applyFrame(self, frame)) {
+        [self _invalidateTextOverhang];
         postFrameChange(self);
+    }
 }
 
 - (void) setFrameRotation: (CGFloat) angle {
@@ -3085,15 +3191,24 @@ static char inputContextKey;
 
     for (NSView *ancestor = _superview; ancestor != nil; ancestor = [ancestor superview]) {
         for (NSLayoutConstraint *constraint in [ancestor constraints]) {
-            NSView *first = viewOfLayoutItem([constraint firstItem]), *second = viewOfLayoutItem([constraint secondItem]);
-            if (([first isKindOfClass:[NSView class]] && [first isDescendantOf:self]) ||
-                ([second isKindOfClass:[NSView class]] && [second isDescendantOf:self]))
-                [constraint setActive:NO];
+            id items[4];
+            NSUInteger count = [constraint _getItems: items];
+            for (NSUInteger i = 0; i < count; i++) {
+                NSView *view = viewOfLayoutItem(items[i]);
+                if ([view isKindOfClass:[NSView class]] && [view isDescendantOf:self]) {
+                    [constraint setActive:NO];
+                    break;
+                }
+            }
         }
     }
 
     [self _deepResignFirstResponder];
     BOOL wasHidden = [self isHiddenOrHasHiddenAncestor];
+    if (!NSIsEmptyRect(NS_EXTRA(NSView, self)->_textOverhang))
+        [_superview setNeedsDisplayInRect: NS_EXTRA(NSView, self)->_textOverhang];
+    NS_EXTRA(NSView, self)->_textOverhang = NSZeroRect;
+    NS_EXTRA(NSView, self)->_textOverhangKnown = NO;
     [self _setSuperview: nil];
     // When the view only moves to another superview, the move itself tells
     // it whether its hidden state changed.
@@ -3567,12 +3682,21 @@ static CGFloat alignmentOriginInset(NSView *view, NSEdgeInsets insets) {
             [wanted addObject: sublayer];
     }
 
+    // Usually there are no other sublayers, and the order is right already.
     NSArray *current = [_layer sublayers];
+    if ([wanted isEqualToArray: current])
+        return;
+
+    // A set of pointers: a search in the array for each sublayer would make adding many subviews one by one cubic.
+    CFMutableSetRef wantedSet = CFSetCreateMutable(NULL, 0, NULL);
+    for (CALayer *sublayer in wanted)
+        CFSetAddValue(wantedSet, sublayer);
     NSMutableArray *ordered = [NSMutableArray arrayWithCapacity: [current count]];
     for (CALayer *sublayer in current) {
-        if ([wanted indexOfObjectIdenticalTo: sublayer] == NSNotFound)
+        if (!CFSetContainsValue(wantedSet, sublayer))
             [ordered addObject: sublayer];
     }
+    CFRelease(wantedSet);
     [ordered addObjectsFromArray: wanted];
 
     if (![ordered isEqualToArray: current])
@@ -3623,6 +3747,8 @@ static inline void clearOwnedBackingLayerDelegate(NSView *self) {
         [_layer setOpacity: NS_EXTRA(NSView, self)->_alphaValue];
         configureLayerGeometry(self);
         configureLayerMask(self);
+        if (NS_EXTRA(NSView, self)->_shadow != nil)
+            configureLayerShadow(self);
     }
 
     [self _addLayerToSuperlayer];
@@ -3813,9 +3939,13 @@ static inline void clearOwnedBackingLayerDelegate(NSView *self) {
 }
 
 - (void) setShadow: (NSShadow *) shadow {
+    // A shadow that was set on the layer itself stays when the view had none.
+    BOOL changes = shadow != nil || NS_EXTRA(NSView, self)->_shadow != nil;
     shadow = [shadow copy];
     [NS_EXTRA(NSView, self)->_shadow release];
     NS_EXTRA(NSView, self)->_shadow = shadow;
+    if (changes)
+        configureLayerShadow(self);
 }
 
 - (BOOL) needsDisplay {
@@ -3977,6 +4107,24 @@ static NSView *displayRootView(NSView *view) {
         [_layer setNeedsDisplayInRect: [self convertRectToLayer: rect]];
 }
 
+- (NSRect) _textOverhangRect {
+    return NSZeroRect;
+}
+
+// Where text reached past the bounds and where it does now is drawn again by the superview.
+- (void) _invalidateTextOverhang {
+    NSRect old = NS_EXTRA(NSView, self)->_textOverhang;
+    NS_EXTRA(NSView, self)->_textOverhang = NSZeroRect;
+    NS_EXTRA(NSView, self)->_textOverhangKnown = NO;
+    if (_superview == nil)
+        return;
+    NSRect now = cachedTextOverhang(self);
+    if (!NSIsEmptyRect(old))
+        [_superview setNeedsDisplayInRect: old];
+    if (!NSIsEmptyRect(now) && !NSEqualRects(now, old))
+        [_superview setNeedsDisplayInRect: now];
+}
+
 - (void) setNeedsDisplay: (BOOL) flag {
     NS_EXTRA(NSView, self)->_needsDisplay = flag;
 
@@ -3994,6 +4142,7 @@ static NSView *displayRootView(NSView *view) {
             [target setNeedsDisplayInRect: [self convertRect: [self visibleRect] toView: target]];
         [[self window] setViewsNeedDisplay: YES];
         [self _setCustomLayerNeedsDisplayInRect: NSZeroRect whole: YES];
+        [self _invalidateTextOverhang];
     }
 }
 
@@ -4019,6 +4168,7 @@ static NSView *displayRootView(NSView *view) {
             NS_EXTRA(NSView, self)->_invalidRects[NS_EXTRA(NSView, self)->_invalidRectCount - 1] = rect;
         }
         clearRectsBeingRedrawn(self);
+        [self _invalidateTextOverhang];
 
         // We also needs to be sure all of our superviews will properly redraw
         // this area, even if they are smart about what to redraw (using
@@ -4793,6 +4943,21 @@ display_subviews:
         }
         releaseSubviewSnapshot(&snapshot);
 
+        if (anySubviewHasTextOverhang(self)) {
+            BOOL previousDamageTracked = lockFocusDamageTracked;
+            lockFocusDamageTracked = YES;
+            @try {
+                [self lockFocus];
+            } @finally {
+                lockFocusDamageTracked = previousDamageTracked;
+            }
+            CGContextRef port = [[NSGraphicsContext currentContext] graphicsPort];
+
+            CGContextClipToRect(port, rect);
+            drawSubviewTextOverhangs(self, port, rect);
+            [self unlockFocus];
+        }
+
         if (anySubviewShowsFocusRing(self)) {
             BOOL previousDamageTracked = lockFocusDamageTracked;
             lockFocusDamageTracked = YES;
@@ -5526,12 +5691,12 @@ static CGFloat backingScaleFactor(NSView *view) {
 
 // Tells the views a constraint names, other than the one that stores it, that they are named or no longer named.
 - (void) _noteItemsOfConstraint: (NSLayoutConstraint *) constraint {
-    id first = [constraint firstItem], second = [constraint secondItem];
+    id items[4];
+    NSUInteger count = [constraint _getItems: items];
 
-    if (first != self && [first isKindOfClass: [NSView class]])
-        [first _constraintNamingDidChange];
-    if (second != self && second != first && [second isKindOfClass: [NSView class]])
-        [second _constraintNamingDidChange];
+    for (NSUInteger i = 0; i < count; i++)
+        if (items[i] != self && [items[i] isKindOfClass: [NSView class]])
+            [items[i] _constraintNamingDidChange];
 }
 
 - (void) addConstraint: (NSLayoutConstraint *) constraint {
@@ -6253,8 +6418,8 @@ static id anchorForView(NSView *view, Class anchorClass, NSLayoutAttribute attri
 // The view whose layer masks this view's layer: the layer shows only where the mask view's layer has content. The mask
 // view is not a subview. A mask view that is in a view hierarchy is taken out of it first (its layer is the mask, so it
 // would lose its own place in the layer tree): macOS 26.7.3 accepts such a view the same way (the old superview no longer has
-// it among its subviews), and does not raise. The compositor does not apply layer masks yet (see CALayer.h), so the mask is
-// only handed to the layer. macOS also makes the view the mask view's superview and gives it the window; this does not.
+// it among its subviews), and does not raise. macOS also makes the view the mask view's superview and gives it the window;
+// this does not.
 // Test: appkit-view-frame-transform.
 - (NSView *) maskView {
     return NS_EXTRA(NSView, self)->_maskView;

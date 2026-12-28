@@ -452,6 +452,7 @@ enum {
     WP_LAYER_SURFACE_EV_CLOSED = 1,
     WP_LAYER_BACKGROUND = 0,
     WP_LAYER_TOP = 2,
+    WP_LAYER_OVERLAY = 3,
     WP_LAYER_ANCHOR_TOP = 1,
     WP_LAYER_ANCHOR_BOTTOM = 2,
     WP_LAYER_ANCHOR_LEFT = 4,
@@ -743,6 +744,7 @@ enum {
     WP_POSITIONER_SLIDE_Y = 2,
     WP_POSITIONER_FLIP_X = 4,
     WP_POSITIONER_FLIP_Y = 8,
+    WP_POSITIONER_RESIZE_Y = 32,
 
     // wp_color_manager_v1.render_intent. Perceptual is the one intent every
     // compositor supporting the protocol must accept.
