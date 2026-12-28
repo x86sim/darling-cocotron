@@ -25,6 +25,7 @@
 #import <AppKit/NSSplitViewItem.h>
 #import <AppKit/NSView.h>
 #import <AppKit/NSViewController.h>
+#import "NSStubForwarding-Private.h"
 
 const CGFloat NSSplitViewItemUnspecifiedDimension = -1.0;
 
@@ -280,6 +281,16 @@ static const CGFloat accessoryMargin = 9;
 
     if ([[host superview] isKindOfClass: [NSSplitView class]])
         [(NSSplitView *) [host superview] adjustSubviews];
+}
+
+// GUESS: only stored. No public property of the item changes with it on macOS 26 (Tier 2, black-box),
+// and what it draws is not observed. Test: tests/appkit-split-view-private-messages.m
+- (BOOL) _hasBaseVibrancyEffect {
+    return NS_EXTRA(NSSplitViewItem, self)->_hasBaseVibrancyEffect;
+}
+
+- (void) _setHasBaseVibrancyEffect: (BOOL) flag {
+    NS_EXTRA(NSSplitViewItem, self)->_hasBaseVibrancyEffect = flag;
 }
 
 - (BOOL) canCollapse {
@@ -666,14 +677,6 @@ static NSInteger othersIn(NSArray *list, id accessory) {
     return self;
 }
 
-- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
-{
-    return [NSMethodSignature signatureWithObjCTypes: "v@:"];
-}
-
-- (void)forwardInvocation:(NSInvocation *)anInvocation
-{
-    NSLog(@"Stub called: %@ in %@", NSStringFromSelector([anInvocation selector]), [self class]);
-}
+NS_STUB_FORWARDING
 
 @end

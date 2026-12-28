@@ -60,12 +60,48 @@ extern uint32_t _CGEventModifierMaskOfKey(CGKeyCode key);
 
 // Posting (CGEventTap.m). The event goes through the taps from `location` on, then to the event
 // stream of the process (see CGEventStream.m). `pid` is the destination process, or 0 for every
-// process; an event for another process is not delivered by this implementation. With `copy` the
-// event is copied (it belongs to the caller), otherwise it is retained until it has been delivered.
+// process; an event for another process is sent to it (CGEventPort.m) and goes through its taps and stream. With
+// `copy` the event is copied (it belongs to the caller), otherwise it is retained until it has been delivered.
 extern void _CGEventPostToPipeline(CGEventRef event, CGEventTapLocation location, pid_t pid, bool copy);
 
 // The event stream (CGEventStream.m), called by the end of the pipeline.
 extern void _CGEventStreamEnqueue(CGEventRef event);
+
+// Events posted to other processes (CGEventPort.m): lets other processes post to this one (once it reads its event
+// stream), and sends an event to another process, or nowhere if that process does not take events.
+__attribute__((visibility("hidden"))) void _CGEventPortOpen(void);
+__attribute__((visibility("hidden"))) void _CGEventSendToProcess(CGEventRef event, pid_t pid);
+
+#pragma GCC visibility push(hidden)
+// Taps of other processes (CGEventTap.m keeps them in its chain, CGEventPort.m talks to the processes). A process that
+// receives an event for one of its windows sends it to the taps of the others before it hands it to its application.
+typedef struct {
+    uint32_t tapId;
+    uint32_t location, placement, options;
+    int32_t pid; // the process the tap was made for, or 0
+    uint32_t reserved;
+    uint64_t mask;
+    uint64_t created; // of the clock all processes have
+} CGEventTapDescription;
+
+enum {
+    kCGTapEventPosted = 1, // posted by the sending process, and it will arrive once more from the window system
+};
+
+// CGEventPort.m, for the process that has the event. Nobody waits for the tap.
+extern void _CGEventPortSendToTap(mach_port_t port, uint32_t tapId, CGEventRef event, uint32_t flags);
+// The taps of this process have changed: the others make their list again.
+extern void _CGEventPortTapsChanged(void);
+
+// CGEventTap.m, called with what other processes sent. `owner` is from the audit trailer, `port` is what launchd has for it.
+extern void _CGEventTapSetForeign(pid_t owner, mach_port_t port, const CGEventTapDescription* taps, int count);
+extern void _CGEventTapOwnerDied(mach_port_t port);
+extern int _CGEventTapDescribe(CGEventTapDescription* taps, int room);
+extern void _CGEventTapRequested(uint32_t tapId, CGEventRef event, uint32_t flags);
+// An event this process has posted came back to it, not to another process.
+extern void _CGEventTapForgetSeen(CGEventRef event);
+
+#pragma GCC visibility pop
 
 // What is sent to a tap's port: pointers within this process only.
 struct TapMachMessage {

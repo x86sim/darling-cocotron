@@ -169,6 +169,7 @@ APPKIT_EXPORT NSDefinitionPresentationType const NSDefinitionPresentationTypeDic
         NSLayoutPriority _horizontalContentHuggingPriority;
         BOOL _wantsBestResolutionOpenGLSurface;
         BOOL _wantsBestResolutionOpenGLSurfaceSet;
+        BOOL _wantsExtendedDynamicRangeOpenGLSurface;
         NSLayoutPriority _verticalContentHuggingPriority;
         NSLayoutPriority _horizontalContentCompressionResistancePriority;
         NSLayoutPriority _verticalContentCompressionResistancePriority;
@@ -188,6 +189,9 @@ APPKIT_EXPORT NSDefinitionPresentationType const NSDefinitionPresentationTypeDic
         BOOL _hasDescendantNeedsLayout;
         BOOL _needsUpdateConstraints;
         BOOL _clipsToBounds;
+        // Where the superview draws text of the view that reaches past its bounds, in the superview's coordinates.
+        NSRect _textOverhang;
+        BOOL _textOverhangKnown;
         BOOL _hasPreparedContentRect;
         NSRect _preparedContentRect;
         BOOL _acceptsTouchEvents;
@@ -598,6 +602,9 @@ APPKIT_EXPORT NSDefinitionPresentationType const NSDefinitionPresentationTypeDic
 
 // Stored and archived; the X11 backend has no high-resolution surfaces.
 @property BOOL wantsBestResolutionOpenGLSurface;
+// Lets the OpenGL context of the view show components above 1.0, where the window backend can.
+// A change takes effect at the next -[NSOpenGLContext update].
+@property BOOL wantsExtendedDynamicRangeOpenGLSurface;
 
 - (void) showDefinitionForAttributedString: (nullable NSAttributedString *) string
                                    atPoint: (NSPoint) origin;
@@ -721,6 +728,11 @@ APPKIT_EXPORT NSDefinitionPresentationType const NSDefinitionPresentationTypeDic
 // The view's own appearance, else its superview's, else the current appearance.
 @property(readonly) NSAppearance *effectiveAppearance;
 
+@end
+
+@protocol NSViewLayerContentScaleDelegate <NSObject>
+@optional
+- (BOOL) layer: (CALayer *) layer shouldInheritContentsScale: (CGFloat) newScale fromWindow: (NSWindow *) window;
 @end
 
 @protocol NSViewToolTipOwner <NSObject>

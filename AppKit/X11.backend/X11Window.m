@@ -329,6 +329,10 @@ static NSArray<NSData *> *windowIconImages(X11Display *display) {
     if (!_dock && [delegate respondsToSelector: @selector(_windowPresentation)])
         presentation = (DarlingWindowPresentation) [delegate _windowPresentation];
     BOOL canBecomeKey = [delegate canBecomeKeyWindow];
+    // The window manager may give the focus to a window that is shown, raised or clicked. A nonactivating panel
+    // takes the keyboard only when it is made key, by the application or by a click (-[NSWindow sendEvent:]).
+    if (canBecomeKey && !_keyRequested && [delegate _isNonactivatingPanel] && ![delegate isKeyWindow])
+        canBecomeKey = NO;
 
     _isModal = [delegate isSheet] || [NSApp modalWindow] == delegate;
     // FIXME: There should be no need for this.
@@ -368,6 +372,9 @@ static NSArray<NSData *> *windowIconImages(X11Display *display) {
     if (isTransient) {
         NSWindow *candidates[3] = {[delegate parentWindow], [NSApp mainWindow], [NSApp keyWindow]};
         for (int i = 0; i < 3 && parent == nil; i++) {
+            // An application may override -keyWindow and -mainWindow and name this window while it is being made.
+            if (candidates[i] == (NSWindow *) delegate)
+                continue;
             X11Window *platform = (X11Window *) [candidates[i] _platformWindow];
             if (![platform isKindOfClass: [X11Window class]] || platform == self || platform->_window == 0)
                 continue;
@@ -389,16 +396,23 @@ static NSArray<NSData *> *windowIconImages(X11Display *display) {
     // window that is not an application window, or one of an application that is not active, is
     // not given the focus by being shown either. Making it the key window
     // asks for the focus explicitly (-[CGSWindow requestToplevelKeyboardFocus]).
+    _acceptsKeyboardInput = canBecomeKey;
     CGSToplevelHints hints = {
         .kind = kind,
         .acceptsKeyboardInput = canBecomeKey,
         .takesFocusWhenShown = _dock || (presentation == DarlingWindowPresentationApplication && [NSApp _mayTakeInputFocus]),
         .skipsTaskList = _skipTaskbar,
+        .nonactivating = [delegate _isNonactivatingPanel],
         .transientFor = parent != nil ? parent->_cgsWindow : nil,
     };
     [_cgsWindow setToplevelHints: &hints];
     // Mapping can reissue these hints after the application has set an out-of-limits frame.
     [self updateSizeHints: _styleMask widenedToFrame: YES];
+}
+
+- (void) focusLost {
+    if (_mapped && [_delegate _isNonactivatingPanel])
+        [self updateWindowManagerHints];
 }
 
 // The window's presentation can change while it is on screen (its collection behavior): the window manager
@@ -552,6 +566,7 @@ static NSArray<NSData *> *windowIconImages(X11Display *display) {
     if (_layerDrawableOwner != nil && _layerDrawableOwner != owner)
         return;
     _layerDrawableOwner = owner;
+    [_cgsWindow discardPresentedBacking];
     _layerDrawableSyncs = syncs;
     [self updateLayerPresentationHints];
 }
@@ -899,6 +914,7 @@ static const int X11ChromelessCornerRadius = (int) kCGSToplevelHiddenTitlebarCor
     // several times, so set everything to nil/NULL/0.
     [_context release];
     _context = nil;
+    [_cgsWindow discardPresentedBacking];
 
     // The window system's window is not heard any more.
     [_cgsWindow setToplevelEventProc: NULL info: NULL];
@@ -993,6 +1009,7 @@ static const int X11ChromelessCornerRadius = (int) kCGSToplevelHiddenTitlebarCor
         if (![_context resizeWithNewSize: size]) {
             [_context release];
             _context = nil;
+            [_cgsWindow discardPresentedBacking];
             [_delegate platformWindowDidInvalidateCGContext: self];
         }
     }
@@ -1175,6 +1192,10 @@ static const int X11ChromelessCornerRadius = (int) kCGSToplevelHiddenTitlebarCor
     // an application asks for both.
     if (!_mapped)
         return;
+    // -canBecomeKeyWindow can answer otherwise than when the window was shown, and a window manager does not
+    // give the focus to a window that says it takes no input.
+    if (!_acceptsKeyboardInput && [_delegate canBecomeKeyWindow])
+        [self updateWindowManagerHints];
     [_cgsWindow requestToplevelKeyboardFocus];
     // The window already holds the focus (the window manager gave it when the window was ordered in
     // and that did not make it key), so no FocusIn follows to report the request.
@@ -1314,7 +1335,7 @@ static const int X11ChromelessCornerRadius = (int) kCGSToplevelHiddenTitlebarCor
                                  bytesPerRow: O2SurfaceGetBytesPerRow(surface)
                                       damage: CGRectMake(0, 0, width, height)
                                       opaque: NO
-                                       owner: _context])
+                                       owner: surface])
             [self openGLFlushBuffer];
     }
     // Layer trees in child windows show the pixels drawn beneath them (see
@@ -1413,6 +1434,7 @@ static void X11WindowToplevelEvent(CGSWindow *window, const CGSToplevelEvent *ev
         // at the new device size, and the window and its views are told before they redraw.
         [_context release];
         _context = nil;
+        [_cgsWindow discardPresentedBacking];
         [_delegate platformWindowDidInvalidateCGContext: self];
         if ([_delegate respondsToSelector: @selector(platformWindow:didChangeBackingScaleFrom:)])
             [_delegate platformWindow: self didChangeBackingScaleFrom: event->oldScale];

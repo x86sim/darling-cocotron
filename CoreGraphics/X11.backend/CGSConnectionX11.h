@@ -22,6 +22,7 @@
 #import <CoreGraphics/CGSConnection.h>
 #import <X11/Xlib.h>
 #import <CoreFoundation/CFRunLoop.h>
+#include <pthread.h>
 #import <Foundation/NSArray.h>
 #import <Foundation/NSSet.h>
 #import <CoreFoundation/CFSocket.h>
@@ -35,6 +36,7 @@
 @class CGSX11InputMethod;
 @class CGSX11EventInjector;
 struct CGSX11ScreenReader;
+struct X11WatchedWindow;
 
 @interface CGSConnectionX11 : CGSConnection <CGSCursorNativeOwner> {
 @public
@@ -45,6 +47,8 @@ struct CGSX11ScreenReader;
 	// top while it has not acted on that, and when it was (see -_frontToplevelForLevel:)
 	Window _frontToplevel;
 	NSMutableArray<NSNumber*>* _frontStale;
+	Time _lastUserTime;     // of the last key or button press
+	BOOL _focusMovedSinceInput;
 	CFTimeInterval _frontTime;
 
 @protected
@@ -57,6 +61,8 @@ struct CGSX11ScreenReader;
 
 	// RandR reported a layout change that -processPendingEvents has not looked at yet.
 	BOOL _layoutChanged;
+	// The panels of the desktop may have changed (see X11FreeArea.h).
+	BOOL _panelsChanged;
 	// Set while the pending events are handled: a query of the key state then does not handle events itself
 	BOOL _processingEvents;
 
@@ -84,13 +90,27 @@ struct CGSX11ScreenReader;
 	// The connection's input method (see CGSX11InputMethod.h), made when the first window uses it.
 	CGSX11InputMethod* _inputMethodSupport;
 
-	// Reads the screen for captures, made on the first one (see CGSX11ScreenImage.h). Guarded by @synchronized(self).
+	// Reads the screen for captures, made on the first one (see CGSX11ScreenImage.h). Guarded by @synchronized on
+	// the lock: a capture can wait for the main thread, which takes @synchronized(self), to draw a window.
+	NSObject* _screenReaderLock;
 	struct CGSX11ScreenReader* _screenReader;
 	BOOL _screenReaderTried;
+	// Closes the reader some time after the last picture of chosen windows. NULL until the first one.
+	dispatch_source_t _screenReaderTimer;
+	dispatch_queue_t _screenReaderQueue;
 
 	// Gives posted events to the server (see CGSX11EventInjector.h), made on first use.
 	CGSX11EventInjector* _injector;
 	BOOL _injectorTried;
+
+	// The windows the process asked to hear about (see -watchWindows:count:), and the connection to the X server that
+	// tells of them, open while there are any. Guarded by the lock.
+	pthread_mutex_t _watchLock;
+	struct X11WatchedWindow* _watchedWindows;
+	int _watchedWindowCount;
+	Display* _watchDisplay;
+	CFSocketRef _watchSocket;
+	CFRunLoopSourceRef _watchSource;
 
 	// The windows of the menus that are shown (see -[CGSWindow setToplevelHoldsInputForMenu:]), oldest first (not retained
 	// beyond the window's own call to -menuWindowHidden:).
@@ -164,6 +184,12 @@ struct CGSX11ScreenReader;
 // selected cursor. Main thread.
 -(void) _applyCursor;
 -(NSArray<NSDictionary*>*) copyWindowDescriptions;
+// The parts of -watchWindows:count:, called with the lock held; the last one takes it.
+-(void) _openWatch;
+-(void) _closeWatch;
+-(void) _findWatchedWindows:(struct X11WatchedWindow*)windows count:(int)count;
+-(void) _readWatchEventsInto:(NSMutableArray<NSNumber*>*)notifications;
+-(void) _postWatchNotifications;
 -(void) _addWindowDescriptionsTo:(NSMutableArray<NSDictionary*>*) result;
 // The toplevel windows of the UI layer.
 -(NSArray<CGSWindowX11*>*) _toplevelWindows;
@@ -187,6 +213,8 @@ struct CGSX11ScreenReader;
 // Whether the pointer, or the keyboard focus, is in a window of this process.
 -(BOOL) _pointerIsOverOwnWindow;
 -(BOOL) _keyboardFocusIsOwnWindow;
+// A posted event has gone to the server, so what it said about keys and buttons is out of date.
+-(void) _forgetInputState;
 
 +(BOOL) isAvailable;
 // The pointer of the process' connection, nil without one. Not retained for the caller (a test of the pointer's
@@ -202,6 +230,10 @@ struct CGSX11ScreenReader;
 -(void) menuWindowShown:(CGSWindowX11*) window;
 -(void) menuWindowHidden:(CGSWindowX11*) window;
 
+// The timestamp for a request that follows from what the user did last
+-(Time) lastUserTime;
+// The process moved the input focus itself, with CurrentTime
+-(void) noteFocusMoved;
 @end
 
 #endif
