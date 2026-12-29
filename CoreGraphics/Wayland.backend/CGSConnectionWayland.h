@@ -300,6 +300,8 @@ typedef enum {
 // The point of one of this connection's windows' surfaces at a global location (the inverse of
 // -globalLocation:ofSurface:point:); NO when the surface is not one of its windows.
 - (BOOL) surfacePoint: (CGPoint *) point forGlobalLocation: (CGPoint) location ofSurface: (struct wl_proxy *) surface;
+// The pointer came into the surface.
+- (void) pointerEnteredSurface: (struct wl_proxy *) surface;
 // Posts what the pointer decoder holds back until the compositor ends it (a scroll frame).
 - (void) flushPendingPointerEvents;
 // Posts the modifier key change the keyboard decoder holds back until the compositor confirms it.
@@ -330,6 +332,8 @@ typedef enum {
 // The serial of the left pointer button press that is held down on a surface of this connection, 0 when the button is not
 // down or the pointer is not in that surface.
 - (uint32_t) heldLeftPressSerialForSurface: (struct wl_proxy *) surface;
+// The compositor was asked to move or resize a window: it takes the pointer and keeps the release.
+- (void) pointerGrabGivenToCompositor;
 // The window of a surface of this connection, nil for none.
 - (CGSWindowWayland *) toplevelForSurface: (struct wl_proxy *) surface;
 // Whether the surface is that of a display overlay (a window made with -becomeDisplayOverlay:), and the

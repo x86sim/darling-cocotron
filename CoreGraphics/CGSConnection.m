@@ -121,12 +121,23 @@ CGSSharedWindowList* _CGSSharedWindowList(int* outDescriptor)
 	return self;
 }
 
--(CGSWindow*) windowForId:(CGSWindowID)winId
+-(CGSWindow*) copyWindowForId:(CGSWindowID)winId
 {
+	// the key is made without +numberWithInt:, which autoreleases
+	NSNumber* key = [[NSNumber alloc] initWithInt: winId];
+	CGSWindow* window;
+
 	@synchronized(_windows)
 	{
-		return [_windows objectForKey: [NSNumber numberWithInt: winId]];
+		window = [[_windows objectForKey: key] retain];
 	}
+	[key release];
+	return window;
+}
+
+-(CGSWindow*) windowForId:(CGSWindowID)winId
+{
+	return [[self copyWindowForId: winId] autorelease];
 }
 
 -(NSArray<CGSWindow*>*) copyAllWindows
@@ -139,10 +150,16 @@ CGSSharedWindowList* _CGSSharedWindowList(int* outDescriptor)
 
 -(void) _windowInvalidated: (CGSWindowID) winId
 {
+	NSNumber* key = [NSNumber numberWithInt: winId];
+	CGSWindow* window;
+
 	@synchronized(_windows)
 	{
-		[_windows removeObjectForKey: [NSNumber numberWithInt: winId]];
+		window = [[_windows objectForKey: key] retain];
+		[_windows removeObjectForKey: key];
 	}
+	// Released after the dictionary has changed: a backend's -dealloc may ask for all windows
+	[window release];
 }
 
 -(void) dealloc
@@ -203,6 +220,11 @@ CGSSharedWindowList* _CGSSharedWindowList(int* outDescriptor)
 -(BOOL) isMouseButtonDown:(CGMouseButton)button
 {
 	return NO;
+}
+
+// For a backend whose window system can fail to tell the process of a button going up.
+-(void) releaseLostButtons
+{
 }
 
 extern void _CGSPostWindowNotification(CGSConnectionID connection, uint32_t type, CGSWindowID window);
@@ -787,7 +809,7 @@ static void* g_nativeObserver;
 
 -(CGError) destroyWindow:(CGSWindowID)winId
 {
-	CGSWindow* win = [self windowForId: winId];
+	CGS_SCOPED_WINDOW win = [self copyWindowForId: winId];
 	if (win == nil)
 		return kCGErrorIllegalArgument;
 	[win invalidate];

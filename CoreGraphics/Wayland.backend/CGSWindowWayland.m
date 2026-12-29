@@ -1863,6 +1863,9 @@ static const CGFloat kTitleStripHeight = 22;
     if (!_ui || hints == NULL)
         return kCGErrorNotImplemented;
     _uiHints = *hints;
+    // Committed with the surface's next contents.
+    if (_uiLayerKeyboardOffered && _role == CGSWaylandRoleLayer && _uiHints.kind == kCGSToplevelKindPlaced)
+        [self sendPlacedLayerKeyboard];
     return kCGSErrorSuccess;
 }
 
@@ -2110,8 +2113,10 @@ static const CGFloat kTitleStripHeight = 22;
     if (point.x >= layout->size.width - border) edge |= 8;
     union wl_argument args[3] = {{.o = (struct wl_object *) seat}, {.u = serial}, {.u = edge}};
     if (edge != 0) {
-        if (layout->resizable)
+        if (layout->resizable) {
             WaylandMarshal(_toplevel, WP_TOPLEVEL_RESIZE, NULL, 0, args);
+            [_waylandConnection pointerGrabGivenToCompositor];
+        }
     } else if (!CGRectIsNull(layout->closeButton) && CGRectContainsPoint(layout->closeButton, point)) {
         CGSToplevelEvent event = {.kind = kCGSToplevelEventCloseRequested, .rect = CGRectNull};
         [self postToplevelEvent: &event];
@@ -2123,6 +2128,7 @@ static const CGFloat kTitleStripHeight = 22;
                        none);
     } else {
         WaylandMarshal(_toplevel, WP_TOPLEVEL_MOVE, NULL, 0, args);
+        [_waylandConnection pointerGrabGivenToCompositor];
     }
     [_waylandConnection flush];
     return YES;
@@ -2136,6 +2142,7 @@ static const CGFloat kTitleStripHeight = 22;
         return kCGErrorFailure;
     union wl_argument args[2] = {{.o = (struct wl_object *) seat}, {.u = serial}};
     WaylandMarshal(_toplevel, WP_TOPLEVEL_MOVE, NULL, 0, args);
+    [_waylandConnection pointerGrabGivenToCompositor];
     [_waylandConnection flush];
     return kCGSErrorSuccess;
 }
@@ -2295,8 +2302,26 @@ static const CGFloat kTitleStripHeight = 22;
     }
 }
 
+- (void) sendPlacedLayerKeyboard {
+    union wl_argument mode[1] = {{.u = _uiHints.acceptsKeyboardInput ? WP_LAYER_KEYBOARD_ON_DEMAND : WP_LAYER_KEYBOARD_NONE}};
+    WaylandMarshal(_layerSurface, WP_LAYER_SURFACE_SET_KEYBOARD_INTERACTIVITY, NULL, 0, mode);
+}
+
+// A placed window that takes keyboard input has the keyboard when the user gives it to it, by a click: "on demand" (of
+// protocol version 4, which the role needs). It is asked for only once the pointer is in the window: a compositor may give
+// a surface that is mapped with it the focus at once, and showing the window is not to take the keyboard.
+- (void) pointerEnteredSurfaceTree {
+    if (_uiLayerKeyboardOffered || _role != CGSWaylandRoleLayer || _uiHints.kind != kCGSToplevelKindPlaced ||
+        !_uiHints.acceptsKeyboardInput)
+        return;
+    _uiLayerKeyboardOffered = YES;
+    [self sendPlacedLayerKeyboard];
+    [self commitUISurface];
+    [_waylandConnection flush];
+}
+
 // A window at its frame: over all other windows, moved by no other surface's exclusive zone (-1), and without the keyboard
-// focus (the protocol default).
+// focus until the user gives it (see -pointerEnteredSurfaceTree).
 - (void) createPlacedLayerRole {
     CGRect display;
     _uiLayerOutput = [_waylandConnection outputProxyForPlacingRect: [self uiDisplayFrame] displayBounds: &display];
@@ -2311,6 +2336,7 @@ static const CGFloat kTitleStripHeight = 22;
     if (_layerSurface == NULL)
         return;
     _role = CGSWaylandRoleLayer;
+    _uiLayerKeyboardOffered = NO;
     union wl_argument anchor[1] = {{.u = WP_LAYER_ANCHOR_TOP | WP_LAYER_ANCHOR_LEFT}};
     WaylandMarshal(_layerSurface, WP_LAYER_SURFACE_SET_ANCHOR, NULL, 0, anchor);
     union wl_argument zone[1] = {{.i = -1}};
@@ -3151,6 +3177,30 @@ static const CGFloat kTitleStripHeight = 22;
     return surface;
 }
 
+// kCGSOrderAbove without a sibling is the front of the process' windows of the level. The compositor stacks toplevels,
+// but the order within a toplevel's surfaces is ours: this window (and what it is attached to) goes above the other
+// attached windows, and the windows attached to it that are not of a higher level go below it.
+- (void) raiseAmongAttachedWindows {
+    int depth = 0;
+    for (CGSWindowWayland *window = self; window->_role == CGSWaylandRoleSubsurface && depth < 16;
+         window = window->_subsurfaceParent, depth++) {
+        CGSWindowWayland *front = nil;
+        for (CGSWindowWayland *sibling in [window->_subsurfaceParent subsurfaceChildrenFrontFirst])
+            if (sibling != window && sibling->_shown && sibling->_level <= window->_level) {
+                front = sibling;
+                break;
+            }
+        if (front != nil && front->_subsurfaceOrder > MAX(window->_subsurfaceOrder, 0))
+            [window placeSubsurfaceNextTo: front above: YES];
+        else if (window->_subsurfaceOrder < 0)
+            [window placeSubsurfaceNextTo: window->_subsurfaceParent above: YES];
+    }
+    // Back one first: each goes directly below this window, so their order among themselves is kept.
+    for (CGSWindowWayland *child in [[self subsurfaceChildrenFrontFirst] reverseObjectEnumerator])
+        if (child->_subsurfaceOrder > 0 && child->_level <= _level)
+            [child placeSubsurfaceNextTo: self above: NO];
+}
+
 - (CGError) orderWindow: (CGSWindowOrderingMode) place
              relativeTo: (CGSWindow *) window
 {
@@ -3271,6 +3321,8 @@ static const CGFloat kTitleStripHeight = 22;
         [self listingChanged];
         static unsigned long shownOrder;
         _rawShownOrder = ++shownOrder;
+        if (place == kCGSOrderAbove)
+            [self raiseAmongAttachedWindows];
         BOOL restored = _unmappedToplevel;
         if (restored)
             [self restoreToplevelState];
