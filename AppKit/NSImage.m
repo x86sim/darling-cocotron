@@ -798,6 +798,53 @@ static void drawAddRemoveTemplate(NSSize size, BOOL add) {
     return self;
 }
 
+// The image of an icon of Icon Services is 32 points, with a representation for each size that the icon can be drawn
+// at; no icon fails an assertion. Black-box observation on macOS 26.7.3. Test: appkit-image-iconref.
+- initWithIconRef: (struct OpaqueIconRef *) iconRef {
+    NSParameterAssert(iconRef != NULL);
+
+    // The icon family of all the data holds the larger sizes as PNG images, named by their type.
+    static const struct {
+        char type[5];
+        unsigned points;
+    } pictures[] = { { "ic11", 16 }, { "ic12", 32 }, { "ic07", 128 }, { "ic13", 128 },
+                     { "ic08", 256 }, { "ic14", 256 }, { "ic09", 512 }, { "ic10", 512 } };
+    IconFamilyHandle family = NULL;
+    if (IconRefToIconFamily(iconRef, kSelectorAllAvailableData, &family) != noErr) {
+        [self release];
+        return nil;
+    }
+    self = [self initWithSize: NSMakeSize(32, 32)];
+
+    const uint8_t *bytes = (const uint8_t *) *family;
+    size_t length = GetHandleSize((Handle) family);
+    size_t offset = 8;
+    while (offset + 8 <= length) {
+        size_t chunk = ((size_t) bytes[offset + 4] << 24) | ((size_t) bytes[offset + 5] << 16) |
+                       ((size_t) bytes[offset + 6] << 8) | bytes[offset + 7];
+        if (chunk < 8 || chunk > length - offset)
+            break;
+        for (size_t i = 0; i < sizeof(pictures) / sizeof(pictures[0]); i++) {
+            if (memcmp(bytes + offset, pictures[i].type, 4) != 0)
+                continue;
+            NSData *data = [NSData dataWithBytes: bytes + offset + 8 length: chunk - 8];
+            NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData: data];
+            if (rep != nil) {
+                [rep setSize: NSMakeSize(pictures[i].points, pictures[i].points)];
+                [self addRepresentation: rep];
+            }
+        }
+        offset += chunk;
+    }
+    DisposeHandle((Handle) family);
+
+    if ([[self representations] count] == 0) {
+        [self release];
+        return nil;
+    }
+    return self;
+}
+
 - initWithData: (NSData *) data {
     Class repClass = [NSImageRep imageRepClassForData: data];
     NSArray *reps = nil;
@@ -3164,3 +3211,76 @@ NSString *const NSImageNameTouchBarCloseTemplate = @"NSTouchBarCloseTemplate";
 }
 
 @end
+
+#if __OBJC2__ && __BLOCKS__
+@implementation NSImage (NSItemProvider)
+
+// QUIRK: these are the image types without the vector formats PDF and SVG, JPEG, PNG and GIF first. public.image is not
+// listed, so a provider that has registered nothing more specific cannot give an image. Undocumented; black-box
+// observation on macOS 26.7.3 (tier 2). Test: tests/appkit-image-item-provider.m
++ (NSArray<NSString *> *) readableTypeIdentifiersForItemProvider {
+    // The order decides what is read, and +imageTypes has none.
+    NSMutableArray *rest = [NSMutableArray arrayWithArray: [self imageTypes]];
+    [rest removeObject: @"com.adobe.pdf"];
+    [rest removeObject: @"public.svg-image"];
+    [rest sortUsingSelector: @selector(compare:)];
+    NSMutableArray *types = [NSMutableArray array];
+    for (NSString *type in [NSArray arrayWithObjects: @"public.jpeg", @"public.png", @"com.compuserve.gif",
+                                                      @"public.tiff", nil]) {
+        if ([rest containsObject: type]) {
+            [types addObject: type];
+            [rest removeObject: type];
+        }
+    }
+    [types addObjectsFromArray: rest];
+    return types;
+}
+
+// QUIRK: data that is not an image gives NSItemProviderUnavailableCoercionError. Undocumented; black-box observation on
+// macOS 26.7.3 (tier 2). Test: tests/appkit-image-item-provider.m
++ (instancetype) objectWithItemProviderData: (NSData *) data
+                             typeIdentifier: (NSString *) typeIdentifier
+                                      error: (NSError **) outError
+{
+    NSImage *image = [[[self alloc] initWithData: data] autorelease];
+    if (image == nil && outError != NULL)
+        *outError = [NSError errorWithDomain: NSItemProviderErrorDomain
+                                        code: NSItemProviderUnavailableCoercionError
+                                    userInfo: nil];
+    return image;
+}
+
+// Highest fidelity first, as documented: TIFF holds every representation, JPEG has no transparency. macOS lists more
+// types, and in another order.
++ (NSArray<NSString *> *) writableTypeIdentifiersForItemProvider {
+    return [NSArray arrayWithObjects: @"public.tiff", @"public.png", @"public.jpeg", nil];
+}
+
+- (NSProgress *) loadDataWithTypeIdentifier: (NSString *) typeIdentifier
+           forItemProviderCompletionHandler: (void (^)(NSData *, NSError *)) completionHandler
+{
+    NSData *data = nil;
+    BOOL png = [typeIdentifier isEqualToString: @"public.png"];
+    if ([typeIdentifier isEqualToString: @"public.tiff"])
+        data = [self TIFFRepresentation];
+    else if (png || [typeIdentifier isEqualToString: @"public.jpeg"]) {
+        // These hold one bitmap: the one with the most pixels.
+        NSBitmapImageRep *best = nil;
+        for (NSBitmapImageRep *rep in [NSBitmapImageRep imageRepsWithData: [self TIFFRepresentation]]) {
+            if (best == nil || [rep pixelsWide] * [rep pixelsHigh] > [best pixelsWide] * [best pixelsHigh])
+                best = rep;
+        }
+        data = [best representationUsingType: png ? NSPNGFileType : NSJPEGFileType
+                                  properties: [NSDictionary dictionary]];
+    }
+    NSError *error = nil;
+    if (data == nil)
+        error = [NSError errorWithDomain: NSItemProviderErrorDomain
+                                    code: NSItemProviderItemUnavailableError
+                                userInfo: nil];
+    completionHandler(data, error);
+    return nil;
+}
+
+@end
+#endif /* __OBJC2__ && __BLOCKS__ */

@@ -142,6 +142,9 @@ extern CGError _CGSWindowSetStyle(CGSConnectionID cid, CGSWindowID wid, uint32_t
 // Names the window that owns the window (0 for none; see -[CGSWindow setOwnerWindow:]). Takes effect when the window is next
 // ordered in, or at once for a window that is shown and can be attached to the new owner.
 extern CGError _CGSWindowSetOwner(CGSConnectionID cid, CGSWindowID wid, CGSWindowID owner);
+// Asks the window system to move the window with the pointer button that is down (the drag of a title bar the window draws
+// itself). Fails where the window system has no such move.
+extern CGError _CGSWindowBeginMove(CGSConnectionID cid, CGSWindowID wid);
 // Whether the window would be attached to the other one if that one were shown and owned it (see -[CGSWindow canAttachToOwnerWindow:])
 extern bool _CGSWindowCanAttach(CGSConnectionID cid, CGSWindowID wid, CGSWindowID owner);
 
@@ -565,6 +568,10 @@ bool _CGSWindowSurfaceForNativeWindow(void* nativeWindow, CGSConnectionID* connI
 #define _kCGSDisplayOverlayWindowCreated CFSTR("_CGSDisplayOverlayWindowCreated")
 CGError _CGSCreateDisplayOverlayWindow(CGSConnectionID connId, CGRect bounds,
                                        CGSWindowID* winId, void** drawable);
+// The same with a window style set before the window is shown: with kCGSWindowStyleNoFocus showing it leaves the
+// keyboard focus where it is while the process has a window of its own on the screen that could have it.
+CGError _CGSCreateDisplayOverlayWindowWithStyle(CGSConnectionID connId, CGRect bounds,
+                                                uint32_t styleFlags, CGSWindowID* winId, void** drawable);
 
 // Private context functions (see CGContext.m). The composite operation is the
 // context's blend mode under a different numbering.
@@ -689,6 +696,8 @@ extern bool _CGSEventHasSetString(CGEventRef event);
 // map has been released without the process hearing of it (the keyboard focus was elsewhere), and goes up in the
 // hardware and combined key states. Keys that were posted with CGEventPost() are left alone.
 extern void _CGSEventStreamSyncKeys(const uint8_t bitmap[32]);
+// The buttons that such events reported as pressed go up in those states: their release will not be heard of.
+extern void _CGSEventStreamReleaseButtons(void);
 // The oldest event, which the caller releases, or NULL once the stream is empty. A reader that was
 // woken has to call this until it returns NULL: the source is signalled again only after that.
 extern CGEventRef _CGSEventStreamCopyNextEvent(void);

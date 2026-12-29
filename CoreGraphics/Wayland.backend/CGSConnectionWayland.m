@@ -1394,7 +1394,8 @@ static const CFTimeInterval kInputSerialGrace = 1.0;
     }
     if (_seat != NULL && name == [(CGSWaylandTablet *) _tabletDecoder seatName]) {
         // The wl_seat proxy is invalid once its global is gone; a later tablet manager must not
-        // be given it. The other seat decoders keep their own state.
+        // be given it. Pointer, touch and keyboard end as when the seat drops them.
+        [self seatCapabilities: 0];
         _seat = NULL;
         [(CGSWaylandInputMethod *) _inputMethodDecoder seatRemoved];
         [(CGSWaylandTablet *) _tabletDecoder seatRemoved];
@@ -2131,6 +2132,10 @@ static BOOL ProcessHoldsDisplaySleepAssertion(void) {
     return [(CGSWaylandPointer *) _pointerDecoder heldLeftPressSerialForSurface: surface];
 }
 
+- (void) pointerGrabGivenToCompositor {
+    [(CGSWaylandPointer *) _pointerDecoder grabGivenToCompositor];
+}
+
 - (CGSWindowWayland *) toplevelForSurface: (struct wl_proxy *) surface {
     uint32_t windowID = [self windowIDForSurface: surface];
     CGSWindow *window = windowID != 0 ? [self windowForId: (CGSWindowID) windowID] : nil;
@@ -2267,6 +2272,11 @@ static BOOL ProcessHoldsDisplaySleepAssertion(void) {
             origin->y = -[window titleStripHeight];
     }
     return window;
+}
+
+- (void) pointerEnteredSurface: (struct wl_proxy *) surface {
+    CGPoint origin;
+    [[[self windowOfPointerSurface: surface origin: &origin] subsurfaceRoot] pointerEnteredSurfaceTree];
 }
 
 - (struct wl_proxy *) pointerTargetForSurface: (struct wl_proxy *) surface point: (CGPoint) point local: (CGPoint *) local {
@@ -2605,6 +2615,7 @@ static NSDictionary *modeDictionary(int32_t width, int32_t height, double refres
         CGSScreen *screen = [[CGSScreen new] autorelease];
         screen.displayID = (CGDirectDisplayID) ([screens count] + 1);
         screen.bounds = bounds;
+        screen.desktopOrigin = logical ? CGPointMake(output->_logicalCurrent.x, output->_logicalCurrent.y) : bounds.origin;
         screen.backingScale = scale;
         if (output->_freeArea != nil)
             screen.freeArea = [output->_freeArea areaInBounds: bounds withMenuBars: output == first];
