@@ -1628,7 +1628,7 @@ static CGFloat toplevelDeviceExtent(CGFloat points, CGFloat scale)
 	if (_window != None)
 	{
 		X11WindowOwnerPublishSharing(_display, _window, type);
-		XFlush(_display);
+		XSync(_display, False); // a picture is taken over another connection, whose requests could be carried out first
 	}
 }
 
@@ -2444,7 +2444,8 @@ static BOOL X11HasWindowManager(Display* display)
 		const uint32_t* in = (const uint32_t*) [icon bytes];
 		for (size_t p = 0; p < count; p++)
 		{
-			uint32_t argb = in[p];
+			// little-endian words, as the icon bitmaps are made
+			uint32_t argb = CFSwapInt32LittleToHost(in[p]);
 			uint32_t alpha = argb >> 24;
 			if (alpha != 0 && alpha != 255)
 			{

@@ -23,12 +23,14 @@
 #import <CoreGraphics/CGSWindow.h>
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurfaceRef.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
+#include <unistd.h>
 #include <mach/mach_time.h>
 #if defined(HAVE_PIPEWIRE) && HAVE_PIPEWIRE
 #include <screen_capture_backend.h>
+extern CGRect CGSCaptureFrameRect(const struct darling_screen_capture_frame *frame, CGRect rect, CGRect bounds);
 #endif
 
 // Where the window system lets the screen be read (see CGDirectDisplay.m), a stream reads it at its frame
@@ -275,6 +277,23 @@ static void receivePipeWireError(int error, void *userData) {
     [(CGDisplayStream *) userData stopFromBackend];
 }
 #endif
+// Display times are mach times; frame intervals and the capture's buffer times are nanoseconds. The two units differ
+// where the timebase is not 1:1 (arm64, PowerPC). The whole and the rest are scaled apart, so that nothing overflows.
+static uint64_t scaleTime(uint64_t time, uint64_t numer, uint64_t denom) {
+    return time / denom * numer + time % denom * numer / denom;
+}
+static uint64_t nanosecondsFromMachTime(uint64_t time) {
+    mach_timebase_info_data_t base;
+    mach_timebase_info(&base);
+    return scaleTime(time, base.numer, base.denom);
+}
+#if defined(HAVE_PIPEWIRE) && HAVE_PIPEWIRE
+static uint64_t machTimeFromNanoseconds(uint64_t ns) {
+    mach_timebase_info_data_t base;
+    mach_timebase_info(&base);
+    return scaleTime(ns, base.denom, base.numer);
+}
+#endif
 static IOSurfaceRef createSurface(size_t width, size_t height, uint32_t pixelFormat, uint8_t **baseOut, uint32_t *strideOut) {
     CFMutableDictionaryRef properties;
     CFNumberRef number;
@@ -419,16 +438,14 @@ static IOSurfaceRef createSurface(size_t width, size_t height, uint32_t pixelFor
 }
 // The surface the next frame goes into and its display time; NO when the frame is not to be delivered.
 - (BOOL) reserveSurface: (size_t *) slot time: (uint64_t *) time drops: (size_t *) drops {
-    struct timespec arrival;
-    clock_gettime(CLOCK_MONOTONIC, &arrival);
-    uint64_t nowNs = (uint64_t) arrival.tv_sec * 1000000000ull + (uint64_t) arrival.tv_nsec;
+    uint64_t now = mach_absolute_time();
     @synchronized (self) {
         size_t i;
         if (!_running) return NO;
         /* The display time is the source's time when it advances, otherwise the arrival time. */
         if (*time <= _lastDisplayTime)
-            *time = nowNs > _lastDisplayTime ? nowNs : _lastDisplayTime + 1;
-        _lastFrameTimeNs = nowNs;
+            *time = now > _lastDisplayTime ? now : _lastDisplayTime + 1;
+        _lastFrameTimeNs = nanosecondsFromMachTime(now);
         _lastDisplayTime = *time;
         if (_inFlight >= _queueDepth) { _pendingDrops++; return NO; }
         for (i = 0; i < _surfaceCount; i++) {
@@ -594,11 +611,14 @@ static IOSurfaceRef createSurface(size_t width, size_t height, uint32_t pixelFor
         int result;
         if (CGRectIsEmpty(bounds)) return kCGErrorIllegalArgument;
         bounds = CGSDesktopRect(bounds);
+        uint32_t displays = 0;
+        CGGetOnlineDisplayList(0, NULL, &displays);
         memset(&callbacks, 0, sizeof(callbacks));
         callbacks.frame = receivePipeWireFrame;
         callbacks.error = receivePipeWireError;
-        result = darling_screen_capture_open((int32_t) bounds.origin.x, (int32_t) bounds.origin.y, (uint32_t) bounds.size.width, (uint32_t) bounds.size.height, _showCursor, darling_screen_capture_supports_hdr() ? 1 : 0, &callbacks, self, &_capture);
-        if (result != 0) return kCGErrorFailure;
+        result = darling_screen_capture_open_display((int32_t) bounds.origin.x, (int32_t) bounds.origin.y, (uint32_t) bounds.size.width, (uint32_t) bounds.size.height, displays <= 1, _showCursor, darling_screen_capture_supports_hdr() ? 1 : 0, &callbacks, self, &_capture);
+        // The user refused: told apart from a backend that failed.
+        if (result != 0) return result == -EACCES ? kCGErrorCannotComplete : kCGErrorFailure;
         result = darling_screen_capture_start(_capture, 1);
         if (result != 0) { darling_screen_capture_close(_capture); _capture = NULL; return kCGErrorFailure; }
         result = darling_screen_capture_wait(_capture, 5000);
@@ -606,7 +626,7 @@ static IOSurfaceRef createSurface(size_t width, size_t height, uint32_t pixelFor
     }
 #else
     /* Without a capture backend no frame can ever be delivered. */
-    return kCGErrorFailure;
+    return kCGErrorCannotComplete;
 #endif
     [self markRunning];
     CFRetain(self);
@@ -683,21 +703,33 @@ static IOSurfaceRef createSurface(size_t width, size_t height, uint32_t pixelFor
     CGRect bounds = CGDisplayBounds(_display);
     CGRect source = [self capturedRect];
     CGRect destination;
-    struct timespec arrival;
     uint64_t pts, nowNs;
     size_t slot = 0, drops = 0;
     if (CGRectIsNull(source) || CGRectIsEmpty(source)) return;
     destination = [self outputRectForSource: source];
     if (CGRectIsNull(destination) || CGRectIsEmpty(destination)) return;
-    clock_gettime(CLOCK_MONOTONIC, &arrival);
-    nowNs = (uint64_t) arrival.tv_sec * 1000000000ull + (uint64_t) arrival.tv_nsec;
+    source = CGSCaptureFrameRect(frame, source, bounds);
+    // The guest's CLOCK_MONOTONIC is another clock. The host's one, of which the buffer's time is, counts the mach time.
+    nowNs = nanosecondsFromMachTime(mach_absolute_time());
     /* The compositor's buffer timestamp (a stream may repeat one timestamp for every buffer). */
-    pts = frame->pts_ns > 0 ? (uint64_t) frame->pts_ns : nowNs;
+    pts = machTimeFromNanoseconds(frame->pts_ns > 0 ? (uint64_t) frame->pts_ns : nowNs);
+    uint64_t due = 0;
     @synchronized (self) {
         /* The minimum frame time is wall-clock time between deliveries. */
-        if (_minimumFrameIntervalNs > 0 && _lastFrameTimeNs != 0 &&
-            nowNs < _lastFrameTimeNs + _minimumFrameIntervalNs)
+        if (_minimumFrameIntervalNs > 0 && _lastFrameTimeNs != 0)
+            due = _lastFrameTimeNs + _minimumFrameIntervalNs;
+    }
+    if (due > nowNs) {
+        // A frame that is early waits, on this thread, which is the capture's own: no other frame need come after it,
+        // and a source as fast as the stream asks for is often early by a little. A newer frame takes its place.
+        struct darling_pw_stream *pipe = darling_screen_capture_pipe(_capture);
+        darling_pw_stream_wait_event(pipe, 0); // the event of this frame, or of a stop
+        @synchronized (self) { if (!_running) return; }
+        if (darling_pw_stream_wait_event(pipe, (int) ((due - nowNs) / 1000000)) != 0)
             return;
+        nowNs = nanosecondsFromMachTime(mach_absolute_time());
+        if (due > nowNs)
+            usleep((useconds_t) ((due - nowNs) / 1000 + 1));
     }
     if (![self reserveSurface: &slot time: &pts drops: &drops]) return;
     IOSurfaceRef surface = _surfaces[slot];
@@ -707,7 +739,7 @@ static IOSurfaceRef createSurface(size_t width, size_t height, uint32_t pixelFor
     uint32_t dw = (uint32_t) destination.size.width, dh = (uint32_t) destination.size.height;
     IOSurfaceLock(surface, 0, NULL);
     if (darling_screen_capture_convert_bgra_rect(frame, base, stride, (uint32_t) _outputWidth, (uint32_t) _outputHeight,
-            (int32_t) (source.origin.x - bounds.origin.x), (int32_t) (source.origin.y - bounds.origin.y),
+            (int32_t) source.origin.x, (int32_t) source.origin.y,
             (uint32_t) source.size.width, (uint32_t) source.size.height, dx, dy, dw, dh) == 0) {
         uint32_t y;
         for (y = 0; y < dh; y++) swizzleBGRA(base + (dy + y) * stride + dx * 4, dw, _pixelFormat);

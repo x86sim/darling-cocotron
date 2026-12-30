@@ -589,7 +589,11 @@ static void destroyProxy(struct wl_proxy **proxy, uint32_t opcode) {
     _uiPositionSent = NO;
     destroyProxy(&_toplevel, WP_TOPLEVEL_DESTROY);
     destroyProxy(&_popup, WP_POPUP_DESTROY);
+    if (_uiLayerPlaced)
+        _waylandConnection->_placedLayerCount--;
+    _uiLayerPlaced = NO;
     destroyProxy(&_layerSurface, WP_LAYER_SURFACE_DESTROY);
+    [self forgetLayerPlaces];
     destroyProxy(&_xdgSurface, WP_XDG_SURFACE_DESTROY);
     _activated = NO;
     _geometrySet = NO;
@@ -712,6 +716,16 @@ static void noContentsAction(const void *bytes, size_t rowBytes, CGSize size, vo
     [self performSelectorOnMainThread: @selector(mapModalWindowsInFront) withObject: nil waitUntilDone: NO];
 }
 
+// While a modal window is away to be mapped again, the compositor activates another window, as for any window that is
+// closed. That activation is no click: the modal windows would be mapped again for it, and so on without an end. So
+// activations say nothing from then on until a modal window is activated; a button press always counts.
+- (void) activatedAmongModalWindows {
+    if ([self isModalLevel])
+        _waylandConnection->_modalWindowsReturning = NO;
+    else if (!_waylandConnection->_modalWindowsReturning)
+        [self keepModalWindowsInFront];
+}
+
 - (void) mapModalWindowsInFront {
     _modalRaisePending = NO;
     NSArray *windows = [_waylandConnection copyAllWindows];
@@ -728,6 +742,8 @@ static void noContentsAction(const void *bytes, size_t rowBytes, CGSize size, vo
         }
     }
     [windows release];
+    if ([modals count] > 0)
+        _waylandConnection->_modalWindowsReturning = YES;
     for (CGSWindowWayland *window in modals) {
         [window orderWindow: kCGSOrderOut relativeTo: nil];
         [window orderWindow: kCGSOrderIn relativeTo: nil];
@@ -1632,17 +1648,23 @@ static const CGFloat kTitleStripHeight = 22;
             return;
     }
     if (!_uiFullscreen && !_uiPending.maximized && !CGRectIsNull(_uiFrame)) {
-        CGFloat mainHeight = CGDisplayBounds(CGMainDisplayID()).size.height;
-        CGPoint topLeft = CGPointMake(_uiFrame.origin.x - _uiContentOffset.x,
-                                      mainHeight - CGRectGetMaxY(_uiFrame) - _uiContentOffset.y);
-        // Only a corner that the application moved is sent: the compositor does not report where the user put the
-        // window, and sending the same corner again would put it back.
-        if (!_uiPositionSent || !CGPointEqualToPoint(topLeft, _uiPositionSentTopLeft)) {
+        // Only a move by the application is sent: the compositor does not report where the user put the window, so
+        // whatever is sent puts it back. A resize that keeps the top edge or the bottom edge is not a move (the
+        // latter is also how the menu bar inside a window comes and goes).
+        BOOL moved = !_uiPositionSent || !CGPointEqualToPoint(_uiContentOffset, _uiPositionOffset) ||
+                     CGRectGetMinX(_uiFrame) != CGRectGetMinX(_uiPositionFrame) ||
+                     (CGRectGetMinY(_uiFrame) != CGRectGetMinY(_uiPositionFrame) &&
+                      CGRectGetMaxY(_uiFrame) != CGRectGetMaxY(_uiPositionFrame));
+        _uiPositionFrame = _uiFrame;
+        _uiPositionOffset = _uiContentOffset;
+        if (moved) {
+            CGFloat mainHeight = CGDisplayBounds(CGMainDisplayID()).size.height;
+            CGPoint topLeft = CGPointMake(_uiFrame.origin.x - _uiContentOffset.x,
+                                          mainHeight - CGRectGetMaxY(_uiFrame) - _uiContentOffset.y);
             CGPoint where = [_waylandConnection compositorPointForDisplayPoint: topLeft];
             union wl_argument position[2] = {{.i = (int32_t) lround(where.x)}, {.i = (int32_t) lround(where.y)}};
             WaylandMarshal(_plasmaSurface, WP_PLASMA_SURFACE_SET_POSITION, NULL, 0, position);
             _uiPositionSent = YES;
-            _uiPositionSentTopLeft = topLeft;
         }
     }
     union wl_argument skip[1] = {{.u = _uiSkipsTaskbar ? 1 : 0}};
@@ -1809,7 +1831,7 @@ static const CGFloat kTitleStripHeight = 22;
             if (activated)
                 [self bumpOrder];
             if (activated)
-                [self keepModalWindowsInFront];
+                [self activatedAmongModalWindows];
             _CGSPostWindowEvent(activated ? kCGSWindowEventActivated : kCGSWindowEventDeactivated,
                                 self.windowId, CGRectNull);
         }
@@ -1959,6 +1981,44 @@ static const CGFloat kTitleStripHeight = 22;
     union wl_argument none[1] = {{.o = NULL}};
     WaylandMarshal(_surface, WP_SURFACE_COMMIT, NULL, 0, none);
     [_surfaceCommitObserver didCommitParentSurface: token];
+    if (_uiLayerPlaced && !CGPointEqualToPoint(_uiLayerOrigin, _uiLayerCommittedOrigin))
+        [self layerPlaceCommitted];
+}
+
+// The compositor measures the pointer in the surface from where the surface is for it then. It answers in order: the events
+// before the answer to this sync were measured from the place before.
+- (void) layerPlaceCommitted {
+    union wl_argument args[1] = {{.o = NULL}};
+    struct wl_proxy *sync = [_waylandConnection createObject: (struct wl_proxy *) _waylandConnection->_wlDisplay
+                                                      opcode: WP_DISPLAY_SYNC
+                                                   interface: &wl_callback_interface
+                                                   arguments: args
+                                                        kind: CGSWaylandObjectLayerPlaceSync
+                                                      object: self];
+    _uiLayerCommittedOrigin = _uiLayerOrigin;
+    _uiLayerPlaces = realloc(_uiLayerPlaces, (_uiLayerPlaceCount + 1) * sizeof(*_uiLayerPlaces));
+    _uiLayerPlaces[_uiLayerPlaceCount++] = (struct CGSLayerPlace) {sync, _uiLayerOrigin};
+}
+
+- (void) layerPlaceTaken: (struct wl_proxy *) sync {
+    WL.wl_proxy_destroy(sync);
+    _uiLayerTakenOrigin = _uiLayerPlaces[0].origin;
+    memmove(_uiLayerPlaces, _uiLayerPlaces + 1, --_uiLayerPlaceCount * sizeof(*_uiLayerPlaces));
+}
+
+- (void) forgetLayerPlaces {
+    for (unsigned i = 0; i < _uiLayerPlaceCount; i++)
+        WL.wl_proxy_destroy(_uiLayerPlaces[i].sync);
+    free(_uiLayerPlaces);
+    _uiLayerPlaces = NULL;
+    _uiLayerPlaceCount = 0;
+}
+
+- (BOOL) getPlacedLayerOrigin: (CGPoint *) origin {
+    if (!_uiLayerPlaced)
+        return NO;
+    *origin = _uiLayerTakenOrigin;
+    return YES;
 }
 
 - (void) applyUIAlpha {
@@ -2270,6 +2330,7 @@ static const CGFloat kTitleStripHeight = 22;
     CGRect frame = [self uiDisplayFrame];
     _uiLayerX = (int32_t) floor(frame.origin.x - display.origin.x);
     _uiLayerY = (int32_t) floor(frame.origin.y - display.origin.y);
+    _uiLayerOrigin = CGPointMake(display.origin.x + _uiLayerX, display.origin.y + _uiLayerY);
     // top, right, bottom, left
     union wl_argument margin[4] = {{.i = _uiLayerY}, {.i = 0}, {.i = 0}, {.i = _uiLayerX}};
     WaylandMarshal(_layerSurface, WP_LAYER_SURFACE_SET_MARGIN, NULL, 0, margin);
@@ -2288,10 +2349,11 @@ static const CGFloat kTitleStripHeight = 22;
     CGRect display;
     struct wl_proxy *output = [_waylandConnection outputProxyForPlacingRect: [self uiDisplayFrame] displayBounds: &display];
     if (output != _uiLayerOutput) {
-        // A layer surface stays on the output it was made for, and compositors may show it nowhere else.
+        // A layer surface stays on the output it was made for, and compositors may show it nowhere else. Until the UI layer
+        // shows it anew it is placed from there.
         CGSToplevelEvent event = {.kind = kCGSToplevelEventDisplayLeft, .rect = CGRectNull};
         [self postToplevelEvent: &event];
-        return;
+        display.origin = CGPointMake(_uiLayerOrigin.x - _uiLayerX, _uiLayerOrigin.y - _uiLayerY);
     }
     int32_t x = _uiLayerX, y = _uiLayerY;
     [self placeLayerSurfaceInDisplay: display];
@@ -2308,7 +2370,7 @@ static const CGFloat kTitleStripHeight = 22;
 }
 
 // A placed window that takes keyboard input has the keyboard when the user gives it to it, by a click: "on demand" (of
-// protocol version 4, which the role needs). It is asked for only once the pointer is in the window: a compositor may give
+// protocol version 4, which the role needs). It is asked for only once the pointer is there: a compositor may give
 // a surface that is mapped with it the focus at once, and showing the window is not to take the keyboard.
 - (void) pointerEnteredSurfaceTree {
     if (_uiLayerKeyboardOffered || _role != CGSWaylandRoleLayer || _uiHints.kind != kCGSToplevelKindPlaced ||
@@ -2342,6 +2404,10 @@ static const CGFloat kTitleStripHeight = 22;
     union wl_argument zone[1] = {{.i = -1}};
     WaylandMarshal(_layerSurface, WP_LAYER_SURFACE_SET_EXCLUSIVE_ZONE, NULL, 0, zone);
     [self placeLayerSurfaceInDisplay: display];
+    // It is nowhere else before.
+    _uiLayerCommittedOrigin = _uiLayerTakenOrigin = _uiLayerOrigin;
+    _uiLayerPlaced = YES;
+    _waylandConnection->_placedLayerCount++;
 }
 
 - (void) createUILayerRole {
