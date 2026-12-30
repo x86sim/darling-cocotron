@@ -1388,6 +1388,18 @@ CTFontRef CTFontCreateForStringWithLanguage(CTFontRef currentFont, CFStringRef s
             result = substituteFont(currentFont, units, unitCount, &codePoints[i], used, language, false);
     }
 
+    // A color font can have a mark and not the letter below it, as with the keycap mark: the letter keeps its font
+    // then, and the mark is what goes missing. Test: tests/coretext-emoji-sequences.m
+    if (result != NULL && result != currentFont && (CTFontGetSymbolicTraits(result) & kCTFontColorGlyphsTrait)) {
+        CFRange sequence = CFStringGetRangeOfComposedCharactersAtIndex(string, range.location);
+        CFIndex head = range.length > 1 && CFStringIsSurrogateHighCharacter(characters[0]) ? 2 : 1;
+        if (sequence.location == range.location && sequence.length >= range.length &&
+            fontCoversText(currentFont, characters, head) && !fontCoversText(result, characters, head)) {
+            CFRelease(result);
+            result = NULL;
+        }
+    }
+
     // Valid text always gets a font: a text engine draws with what it is given
     // without checking for NULL.
     // QUIRK: text that no font has a character of gets the current font, whose
@@ -2133,6 +2145,18 @@ CGRect CTFontGetBoundingRectsForGlyphs(CTFontRef font, CTFontOrientation orienta
     }
     CGFontRelease(graphicsFont);
     return total;
+}
+
+const void **KTFontShapingSlot(CTFontRef font)
+{
+    KTFont *object = ktFont(font);
+    return object != nil ? &object->_shaping : NULL;
+}
+
+void **KTFontShaperSlot(CTFontRef font)
+{
+    KTFont *object = ktFont(font);
+    return object != nil ? &object->_shaper : NULL;
 }
 
 CGFloat KTFontGetPairKerning(CTFontRef font, CGGlyph first, CGGlyph second)

@@ -1301,6 +1301,10 @@ static NSDictionary *legacyModeDictionary(NSDictionary *mode, NSUInteger index, 
         [legacy setObject: [NSNumber numberWithDouble: 0.0] forKey: (NSString *) kCGDisplayRefreshRate];
     if ([legacy objectForKey: (NSString *) kCGDisplayIOFlags] == nil)
         [legacy setObject: modeIOFlags(isDefault) forKey: (NSString *) kCGDisplayIOFlags];
+    // A CFBoolean in the dictionary of every mode: programs hand it to CFBooleanGetValue without looking.
+    // The value is the one CGDisplayModeIsUsableForDesktopGUI gives for the mode.
+    if ([legacy objectForKey: (NSString *) kCGDisplayModeUsableForDesktopGUI] == nil)
+        [legacy setObject: (id) kCFBooleanTrue forKey: (NSString *) kCGDisplayModeUsableForDesktopGUI];
     return legacy;
 }
 
@@ -3055,6 +3059,16 @@ __attribute__((visibility("hidden"))) CGRect CGSDesktopRect(CGRect rect) {
     return CGRectOffset(rect, origin.x, origin.y);
 }
 
+// `rect` of a display with these bounds, both in points, in the pixels of a captured frame of that display.
+__attribute__((visibility("hidden"))) CGRect CGSCaptureFrameRect(const struct darling_screen_capture_frame *frame,
+        CGRect rect, CGRect bounds) {
+    CGFloat x = frame->width / bounds.size.width, y = frame->height / bounds.size.height;
+    CGFloat left = floor((rect.origin.x - bounds.origin.x) * x), top = floor((rect.origin.y - bounds.origin.y) * y);
+    CGFloat right = MIN(ceil((CGRectGetMaxX(rect) - bounds.origin.x) * x), frame->width);
+    CGFloat bottom = MIN(ceil((CGRectGetMaxY(rect) - bounds.origin.y) * y), frame->height);
+    return CGRectMake(left, top, right - left, bottom - top);
+}
+
 // One captured frame, converted into the caller's pixels by the stream's frame callback.
 typedef struct {
     pthread_mutex_t lock;
@@ -3070,11 +3084,11 @@ static void CGDisplayImageGrabFrame(const struct darling_screen_capture_frame *f
 
     pthread_mutex_lock(&grab->lock);
     if (!grab->done) {
+        CGRect source = CGSCaptureFrameRect(frame, grab->captureRect, grab->bounds);
         grab->converted = darling_screen_capture_convert_bgra_rect(frame, grab->pixels, (uint32_t) grab->bytesPerRow,
             (uint32_t) grab->width, (uint32_t) grab->height,
-            (int32_t) (grab->captureRect.origin.x - grab->bounds.origin.x),
-            (int32_t) (grab->captureRect.origin.y - grab->bounds.origin.y),
-            (uint32_t) grab->captureRect.size.width, (uint32_t) grab->captureRect.size.height,
+            (int32_t) source.origin.x, (int32_t) source.origin.y,
+            (uint32_t) source.size.width, (uint32_t) source.size.height,
             0, 0, (uint32_t) grab->width, (uint32_t) grab->height) == 0;
         grab->done = 1;
         pthread_cond_signal(&grab->cond);
@@ -3114,10 +3128,13 @@ CGImageRef CGDisplayCreateImageForRect(CGDirectDisplayID display, CGRect rect) {
     {
         struct darling_screen_capture_callbacks callbacks;
         CGRect desktop = CGSDesktopRect(bounds);
+        uint32_t displays = 0;
+        CGGetOnlineDisplayList(0, NULL, &displays);
         memset(&callbacks, 0, sizeof(callbacks));
         callbacks.frame = CGDisplayImageGrabFrame;
-        result = darling_screen_capture_open((int32_t) desktop.origin.x, (int32_t) desktop.origin.y,
-            (uint32_t) desktop.size.width, (uint32_t) desktop.size.height, 1,
+        // Where the portal tells where its streams are and none is this display's, there is no picture of it.
+        result = darling_screen_capture_open_display((int32_t) desktop.origin.x, (int32_t) desktop.origin.y,
+            (uint32_t) desktop.size.width, (uint32_t) desktop.size.height, displays <= 1, 1,
             darling_screen_capture_supports_hdr() ? 1 : 0, &callbacks, &grab, &stream);
     }
     if (result == 0 && stream != NULL) {

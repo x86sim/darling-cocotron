@@ -35,6 +35,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 #import <AppKit/NSImage.h>
 #import <AppKit/NSImageView.h>
 #import <AppKit/NSMainMenuView.h>
+#import "private-include/AppKit/NSMenuBarController.h"
 #import <AppKit/NSGlobalMenu+Private.h>
 #import <AppKit/NSMenu.h>
 #import <AppKit/NSMenuItem.h>
@@ -233,6 +234,7 @@ NSInteger NSBitsPerPixelFromDepth(NSWindowDepth depth) {
 - (NSView *) _firstKeyViewInReadingOrder;
 - (void) _makeFirstResponder: (NSResponder *) responder selecting: (NSSelectionDirection) direction;
 - (void) _passKeyToFrontmostWindow;
+- (DarlingWindowTraits) _windowTraits;
 @end
 
 @interface NSApplication (private)
@@ -359,6 +361,7 @@ static BOOL hostsFieldEditor(NSView *view) {
 
 @interface NSView (NSWindowBackingProperties)
 - (void) _backingPropertiesDidChange;
+- (void) _layersInheritBackingScale;
 - (void) _updateLayerContextFrames;
 @end
 
@@ -1271,6 +1274,8 @@ static NSArray *onScreenWindowDescriptions(void) {
 
         NS_EXTRA(NSWindow, self)->_menuView = [[NSMainMenuView alloc] initWithFrame: menuFrame
                                                      menu: NS_EXTRA(NSWindow, self)->_menu];
+        // As in the menu bar, the first menu of the strip carries the application name.
+        [NS_EXTRA(NSWindow, self)->_menuView setApplicationName: [NSMenuBarController applicationName]];
         [NS_EXTRA(NSWindow, self)->_menuView setAutoresizingMask: NSViewWidthSizable | NSViewMinYMargin];
         [_backgroundView addSubview: NS_EXTRA(NSWindow, self)->_menuView];
         // The strip is there for a menu set later, and takes no room until there are items to show.
@@ -3016,7 +3021,18 @@ static NSArray *onScreenWindowDescriptions(void) {
 // shown, as the answers depend on the window's state then (a child window is attached by then, the
 // window is visible, so -canBecomeMainWindow answers for a window that is on screen).
 - (int) _windowPresentation {
-    DarlingWindowTraits traits = {
+    DarlingWindowTraits traits = [self _windowTraits];
+    return DarlingWindowPresentationFor(&traits);
+}
+
+// Whether the window is above the windows of other applications (see DarlingWindowPresentation.h for the rule).
+- (BOOL) _floatsAboveApplications {
+    DarlingWindowTraits traits = [self _windowTraits];
+    return DarlingWindowFloatsAboveApplications(&traits);
+}
+
+- (DarlingWindowTraits) _windowTraits {
+    return (DarlingWindowTraits) {
         .leavesWindowCycle = ([self collectionBehavior] & (NSWindowCollectionBehaviorTransient |
                                                           NSWindowCollectionBehaviorStationary |
                                                           NSWindowCollectionBehaviorIgnoresCycle)) != 0,
@@ -3029,9 +3045,12 @@ static NSArray *onScreenWindowDescriptions(void) {
         .isTooltip = [self isKindOfClass: [NSToolTipWindow class]],
         .isModal = [self isSheet] || [NSApp modalWindow] == self,
         .ignoresMouse = [self ignoresMouseEvents],
+        .isNonactivatingPanel = (NS_EXTRA(NSWindow, self)->_styleMask & NSWindowStyleMaskNonactivatingPanel) != 0 &&
+                                [self isKindOfClass: [NSPanel class]],
+        .hidesOnDeactivate = [self hidesOnDeactivate],
+        .parentFloats = [[self parentWindow] _floatsAboveApplications],
         .level = [self level],
     };
-    return DarlingWindowPresentationFor(&traits);
 }
 
 - (BOOL) canBecomeVisibleWithoutLogin {
@@ -3902,8 +3921,10 @@ static NSRect constrainRectToScreen(NSRect rect, NSScreen *screen) {
     NS_EXTRA(NSWindow, self)->_flushNeeded = NO;
     BOOL doFlush = YES;
 
+    // An OpenGL content view shows its own pixels. That leaves nothing to flush only when it covers the whole window: a
+    // menu in the window (and whatever else the frame view draws around the content) is in the backing.
     if ([self isOpaque] && [_contentView isKindOfClass: [NSOpenGLView class]] &&
-        [_contentView isOpaque]) {
+        [_contentView isOpaque] && NSContainsRect([_contentView frame], [_backgroundView bounds])) {
         doFlush = NO;
     }
     if (doFlush) {
@@ -5987,6 +6008,16 @@ static const NSTimeInterval FullScreenConfirmationTimeout = 3.0;
 - (void) setPrefersFullWidthTitlebarWhenAccessoriesVisible: (BOOL) prefers {
 }
 
+// Private AppKit selector (not in public headers; default not verified on macOS; stored only).
+// Test: tests/appkit-window-titlebar-vc-appearance.m
+- (BOOL) titlebarHandlesDoubleClickWhenTransparent {
+    return NS_EXTRA(NSWindow, self)->_titlebarHandlesDoubleClickWhenTransparent;
+}
+
+- (void) setTitlebarHandlesDoubleClickWhenTransparent: (BOOL) handles {
+    NS_EXTRA(NSWindow, self)->_titlebarHandlesDoubleClickWhenTransparent = handles != NO;
+}
+
 // QUIRK: the three appearance queries below are private AppKit selectors that SwiftUI's NSHostingView sends while it
 // infers its environment. They are not in the public headers; their answers were read from macOS 26.7.3 (black-box
 // observation, evidence tier 2) over these window states: key and main; key only (a panel, a window made key
@@ -6481,6 +6512,7 @@ static const NSTimeInterval FullScreenConfirmationTimeout = 3.0;
                           object: self
                         userInfo: info];
     [_backgroundView _backingPropertiesDidChange];
+    [_backgroundView _layersInheritBackingScale];
 }
 
 - (void) platformWindowStyleChanged: (CGWindow *) window {

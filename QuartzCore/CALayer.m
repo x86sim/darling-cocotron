@@ -10,6 +10,7 @@
 #import <QuartzCore/CALayerContext.h>
 #import <QuartzCore/CAMediaTimingFunction.h>
 #import <QuartzCore/CAScrollLayer.h>
+#import <QuartzCore/CAShapeLayer.h>
 #import <QuartzCore/CATransition.h>
 #import <QuartzCore/CATextLayer.h>
 #import <QuartzCore/CATransaction.h>
@@ -784,6 +785,7 @@ static void unuseSurfaceContents(id contents) {
 - (void) setContents: (id) value {
     if (contentsUnchanged(self, value))
         return;
+    NS_EXTRA(CALayer, self)->_reducedScale = 0;
     id old = NS_EXTRA(CALayer, self)->_contents;
     value = [value retain];
     // The same object again (a surface written to since it was uploaded) keeps its count.
@@ -811,12 +813,22 @@ static void unuseSurfaceContents(id contents) {
     return NS_EXTRA(CALayer, self)->_contentsScale;
 }
 
+- (CGFloat) _pixelsPerPoint {
+    if (NS_EXTRA(CALayer, self)->_reducedScale > 0)
+        return NS_EXTRA(CALayer, self)->_reducedScale;
+    return NS_EXTRA(CALayer, self)->_contentsScale > 0 ? NS_EXTRA(CALayer, self)->_contentsScale : 1;
+}
+
 - (void) setContentsScale: (CGFloat) value {
     if (NS_EXTRA(CALayer, self)->_contentsScale == value)
         return;
     NS_EXTRA(CALayer, self)->_contentsScale = value;
     [self _markShadowChanged];
     [self _startContextTimer];
+    // What these layers show comes from their own properties, so they make it again. The contents of other
+    // layers stay as they are until -setNeedsDisplay.
+    if ([self _drawsOwnContent] || [self isKindOfClass: [CATextLayer class]])
+        [self setNeedsDisplay];
 }
 
 - (CGRect) contentsCenter {
@@ -1100,6 +1112,7 @@ static char CALayerModelLayerKey;
     [copy setMasksToBounds: [self masksToBounds]];
     NS_EXTRA(CALayer, copy)->_isOwnSurface = NS_EXTRA(CALayer, self)->_isOwnSurface;
     [copy setContents: [self contents]];
+    NS_EXTRA(CALayer, copy)->_reducedScale = NS_EXTRA(CALayer, self)->_reducedScale;
     [copy setContentsScale: [self contentsScale]];
     [copy setContentsGravity: [self contentsGravity]];
     [copy setContentsRect: [self contentsRect]];
@@ -1188,12 +1201,15 @@ static char CALayerModelLayerKey;
     [copy setMasksToBounds: [self masksToBounds]];
     NS_EXTRA(CALayer, copy)->_isOwnSurface = NS_EXTRA(CALayer, self)->_isOwnSurface;
     [copy setContents: [self contents]];
+    NS_EXTRA(CALayer, copy)->_reducedScale = NS_EXTRA(CALayer, self)->_reducedScale;
     [copy setContentsRect: [self contentsRect]];
     [copy setContentsCenter: [self contentsCenter]];
     [copy setContentsGravity: [self contentsGravity]];
     [copy setContentsScale: [self contentsScale]];
     [copy setGeometryFlipped: [self isGeometryFlipped]];
     [copy setName: [self name]];
+    if ([self isKindOfClass: [CAShapeLayer class]])
+        [(CAShapeLayer *) self _copyShapeValuesTo: (CAShapeLayer *) copy];
     _CALayerApplyAnimations(self, copy,
                             [self convertTime: CACurrentMediaTime() fromLayer: nil]);
 
@@ -2162,9 +2178,18 @@ static void replaceColor(CGColorRef *slot, CGColorRef value) {
     [self _startContextTimer];
 }
 
+// The pixels of a bitmap for a length of a layer
+static size_t pixelsForLength(CGFloat length, CGFloat scale) {
+    CGFloat pixels = MAX(length, 0) * scale;
+    // A third of a point times three is not exactly one: that must not add a pixel, which would blur the content.
+    if (scale != 1 && fabs(pixels - round(pixels)) < 1e-3)
+        pixels = round(pixels);
+    return (size_t) ceil(pixels);
+}
+
 // Draws the layer's content with -drawInContext: (or the delegate's
-// -drawLayer:inContext:) into a bitmap the size of the contents extent (the bounds
-// for most layers) and makes that the
+// -drawLayer:inContext:) into a bitmap with contentsScale pixels for each point of the
+// contents extent (the bounds for most layers) and makes that the
 // layer's contents, which the renderer uploads as a texture. A delegate that
 // implements -displayLayer: sets the contents itself instead.
 // While an animation of a key with +needsDisplayForKey: runs, the presentation copy draws, so
@@ -2180,9 +2205,20 @@ static void replaceColor(CGColorRef *slot, CGColorRef value) {
         return;
     }
 
+    CAShapeLayer *shapeValues = nil;
+    if ([self isKindOfClass: [CAShapeLayer class]]) {
+        shapeValues = animated ? (CAShapeLayer *) [self presentationLayer] : nil;
+        [(CAShapeLayer *) self _setDrawnValues: shapeValues];
+    }
+
     CGRect extent = [self _contentsExtent];
-    size_t width = CGRectIsNull(extent) ? 0 : (size_t) ceil(MAX(extent.size.width, 0));
-    size_t height = CGRectIsNull(extent) ? 0 : (size_t) ceil(MAX(extent.size.height, 0));
+    CGFloat scale = MAX(NS_EXTRA(CALayer, self)->_contentsScale, 0); // without a positive scale there are no pixels
+    // OpenGL does not take larger textures everywhere: a very large layer gets fewer pixels for a point, but not less than one.
+    CGFloat longest = MAX(extent.size.width, extent.size.height);
+    if (scale > 1 && longest * scale > 16384)
+        scale = MAX(16384 / longest, 1);
+    size_t width = CGRectIsNull(extent) ? 0 : pixelsForLength(extent.size.width, scale);
+    size_t height = CGRectIsNull(extent) ? 0 : pixelsForLength(extent.size.height, scale);
     if (width == 0 || height == 0) {
         [self setContents: nil];
         return;
@@ -2204,14 +2240,18 @@ static void replaceColor(CGColorRef *slot, CGColorRef value) {
         CGContextTranslateCTM(context, 0, height);
         CGContextScaleCTM(context, 1, -1);
     }
+    if (scale != 1)
+        CGContextScaleCTM(context, scale, scale);
     CGContextTranslateCTM(context, -extent.origin.x, -extent.origin.y);
     // what drawing reads stays alive while other threads set new values
     const uint64_t frame = CAFrameBegin();
     @try {
         NSAutoreleasePool *pool = [NSAutoreleasePool new];
         CALayer *drawn = self;
-        // The copy of a text or shape layer lacks its string or path, so these draw themselves.
-        if (animated && ![self _drawsOwnContent] && ![self isKindOfClass: [CATextLayer class]])
+        // The copy of a text layer lacks its string, so it draws itself.
+        if (shapeValues != nil)
+            drawn = shapeValues;
+        else if (animated && ![self _drawsOwnContent] && ![self isKindOfClass: [CATextLayer class]])
             drawn = [self presentationLayer] ?: self;
         [drawn drawInContext: context];
         [pool drain];
@@ -2221,6 +2261,8 @@ static void replaceColor(CGColorRef *slot, CGColorRef value) {
 
     CGImageRef image = CGBitmapContextCreateImage(context);
     [self setContents: (id) image];
+    if (scale < NS_EXTRA(CALayer, self)->_contentsScale)
+        NS_EXTRA(CALayer, self)->_reducedScale = scale;
     if (image != NULL)
         CGImageRelease(image);
     CGContextRelease(context);
@@ -2379,6 +2421,16 @@ static CGRect applyToRect(CATransform3D m, CGRect rect) {
         maxY = MAX(maxY, corners[i].y);
     }
     return CGRectMake(minX, minY, maxX - minX, maxY - minY);
+}
+
+// The point is in the layer's own coordinates; whether it is hidden does not matter.
+- (BOOL) containsPoint: (CGPoint) point {
+    return CGRectContainsPoint([self bounds], point);
+}
+
+// The size of the frame, as observed on macOS 26.7.3.
+- (CGSize) preferredFrameSize {
+    return [self frame].size;
 }
 
 - (CGPoint) convertPoint: (CGPoint) point fromLayer: (CALayer *) layer {
@@ -2828,14 +2880,56 @@ static void removeAnimationLocked(CALayer *self, NSString *key) {
     return [_CALayerValues(self) objectForKey: key];
 }
 
+// Whether a type encoding is that of a Core Graphics object (CGColorRef, CGPathRef).
+static BOOL isCGObjectType(const char *type) {
+    if (type[0] == 'r')
+        type++;
+    return strncmp(type, "^{CG", 4) == 0;
+}
+
+// Colours and paths are objects to key-value coding (Core Animation Programming Guide, "Key-Value
+// Coding Extensions"; setValue:forKey:@"path" is how animation libraries set a shape layer's path),
+// but not to the generic implementation, which would keep them beside the property. Observed on
+// macOS 26.7.3 as well. Test: tests/quartzcore-shape-layer-animation.m.
+static BOOL setCGObjectProperty(id self, id value, NSString *key) {
+    if ([key length] == 0)
+        return NO;
+    SEL setter = NSSelectorFromString([NSString stringWithFormat: @"set%@%@:",
+            [[key substringToIndex: 1] uppercaseString], [key substringFromIndex: 1]]);
+    Method method = class_getInstanceMethod(object_getClass(self), setter);
+    char type[64] = "";
+    if (method == NULL || method_getNumberOfArguments(method) != 3)
+        return NO;
+    method_getArgumentType(method, 2, type, sizeof(type));
+    if (!isCGObjectType(type))
+        return NO;
+    ((void (*)(id, SEL, const void *)) method_getImplementation(method))(self, setter, value);
+    return YES;
+}
+
+static BOOL getCGObjectProperty(id self, NSString *key, id *value) {
+    SEL getter = NSSelectorFromString(key);
+    Method method = class_getInstanceMethod(object_getClass(self), getter);
+    char type[64] = "";
+    if (method == NULL || method_getNumberOfArguments(method) != 2)
+        return NO;
+    method_getReturnType(method, type, sizeof(type));
+    if (!isCGObjectType(type))
+        return NO;
+    *value = (id) ((const void *(*) (id, SEL)) method_getImplementation(method))(self, getter);
+    return YES;
+}
+
 - (void) setValue: (id) value forKey: (NSString *) key {
-    if (![self _setDynamicValue: value forKey: key])
+    if (![self _setDynamicValue: value forKey: key] && !setCGObjectProperty(self, value, key))
         [super setValue: value forKey: key];
 }
 
 - valueForKey: (NSString *) key {
     id dynamicValue;
     if ([self _getDynamicValue: &dynamicValue forKey: key])
+        return dynamicValue;
+    if (getCGObjectProperty(self, key, &dynamicValue))
         return dynamicValue;
     if ([key isEqualToString: @"bounds"])
         return [NSValue valueWithRect: NS_EXTRA(CALayer, self)->_bounds];

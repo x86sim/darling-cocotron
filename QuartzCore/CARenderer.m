@@ -1636,6 +1636,19 @@ static NSString *animatedKey(CAAnimation *animation, NSString *key)
     return dot.location != NSNotFound ? [path substringToIndex: dot.location] : path;
 }
 
+// The properties of a shape layer that its content is drawn from. The documentation lists them as
+// animatable; +needsDisplayForKey: is left alone.
+static BOOL isShapeContentKey(NSString *key)
+{
+    static NSString *const keys[] = {@"path", @"fillColor", @"strokeColor", @"strokeStart", @"strokeEnd",
+                                     @"lineWidth", @"miterLimit", @"lineDashPhase"};
+
+    for (NSUInteger i = 0; i < sizeof(keys) / sizeof(*keys); i++)
+        if ([key isEqualToString: keys[i]])
+            return YES;
+    return NO;
+}
+
 BOOL _CALayerRedrawsForAnimations(CALayer *layer, CFTimeInterval time, BOOL *ended)
 {
     if (![layer _hasAnyAnimations])
@@ -1648,7 +1661,8 @@ BOOL _CALayerRedrawsForAnimations(CALayer *layer, CFTimeInterval time, BOOL *end
     for (NSUInteger i = 0; i < count; i++) {
         NSString *key = animatedKey(list[i].animation, list[i].key);
 
-        if (key != nil && [[layer class] needsDisplayForKey: key]) {
+        if (key != nil && ([[layer class] needsDisplayForKey: key] ||
+                           ([layer isKindOfClass: [CAShapeLayer class]] && isShapeContentKey(key)))) {
             redraws = YES;
             running = running || !animationIsOver(&list[i]);
         }
@@ -1705,6 +1719,19 @@ static void applyDynamicAnimations(CALayer *model, CALayer *presentation, CFTime
     }
 }
 
+static void applyShapeAnimations(CAShapeLayer *model, CAShapeLayer *presentation, CFTimeInterval time)
+{
+    [presentation setPath: interpolatePathInLayerKey(model, @"path", YES, model.path, time)];
+    [presentation setFillColor: interpolateColorInLayerKey(model, @"fillColor", YES, model.fillColor, time)];
+    [presentation setStrokeColor: interpolateColorInLayerKey(model, @"strokeColor", YES, model.strokeColor, time)];
+    [presentation setStrokeStart: interpolateFloatInLayerKey(model, @"strokeStart", YES, model.strokeStart, time)];
+    [presentation setStrokeEnd: interpolateFloatInLayerKey(model, @"strokeEnd", YES, model.strokeEnd, time)];
+    [presentation setLineWidth: interpolateFloatInLayerKey(model, @"lineWidth", YES, model.lineWidth, time)];
+    [presentation setMiterLimit: interpolateFloatInLayerKey(model, @"miterLimit", YES, model.miterLimit, time)];
+    [presentation setLineDashPhase: interpolateFloatInLayerKey(
+            model, @"lineDashPhase", YES, model.lineDashPhase, time)];
+}
+
 void _CALayerApplyAnimations(CALayer *model, CALayer *presentation,
                              CFTimeInterval time)
 {
@@ -1745,6 +1772,8 @@ void _CALayerApplyAnimations(CALayer *model, CALayer *presentation,
             model, @"shadowOffset", YES, model.shadowOffset, time)];
     [presentation setShadowPath: interpolatePathInLayerKey(
             model, @"shadowPath", YES, model.shadowPath, time)];
+    if ([model isKindOfClass: [CAShapeLayer class]])
+        applyShapeAnimations((CAShapeLayer *) model, (CAShapeLayer *) presentation, time);
     applyDynamicAnimations(model, presentation, time);
 }
 
@@ -2572,7 +2601,7 @@ static void scaleColorByTextureAlpha(void) {
     size_t pixelsWide = [layer _texturePixelSize].width;
     size_t pixelsHigh = [layer _texturePixelSize].height;
 #endif /* __ppc__ */
-    CGFloat scale = layer.contentsScale > 0 ? layer.contentsScale : 1;
+    CGFloat scale = [layer _pixelsPerPoint];
     CGSize partSize = CGSizeMake(fabs(part.size.width) * pixelsWide / scale,
                                  fabs(part.size.height) * pixelsHigh / scale);
     rect = CALayerContentsRectForGravity(layer.contentsGravity, rect, partSize);

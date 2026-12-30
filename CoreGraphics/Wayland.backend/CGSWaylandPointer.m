@@ -20,6 +20,7 @@
 
 #import "CGSWaylandPointer.h"
 #import "CGSWaylandCursor.h"
+#import "CGSWaylandInput.h"
 #import "CGSConnectionWayland.h"
 #import "CGSWindowWayland.h"
 #import "WaylandLibrary.h"
@@ -193,6 +194,7 @@ static BOOL sProcessLastGlobalValid;
     _hasPendingTimestamp = NO;
     [self destroyPinch];
     [self destroyHold];
+    [self endPlacedPress];
     [self releasePointerLockObjects];
     id<CGSNativeConnectionObserver> observer = [self observer];
     BOOL had = _pointer != NULL;
@@ -248,6 +250,7 @@ static BOOL sProcessLastGlobalValid;
     if (_wireFocus == surface)
         _wireFocus = NULL;
     if (_focus == surface) {
+        [self endPlacedPress];
         _focus = NULL;
         _enterSerial = 0;
         _pressed = 0;
@@ -305,8 +308,10 @@ static BOOL sProcessLastGlobalValid;
 }
 
 - (BOOL) getLastGlobalLocation: (CGPoint *) location {
-    // On the main thread the surface's window may have moved under the stationary pointer.
-    if ([NSThread isMainThread])
+    // On the main thread the surface's window may have moved under the stationary pointer. (Where the pointer is in a window
+    // that the compositor has at its frame was noted as it was measured, and does not change with the window.)
+    CGPoint origin;
+    if ([NSThread isMainThread] && ![self getPlacedOriginOfFocus: &origin])
         [self noteGlobalLocation];
     @synchronized(self) {
         if (_lastGlobalValid) {
@@ -326,6 +331,65 @@ static BOOL sProcessLastGlobalValid;
     }
 }
 
+#pragma mark - A window that moves with the pointer
+
+- (BOOL) getPlacedOriginOfFocus: (CGPoint *) origin {
+    if (_connection->_placedLayerCount == 0)
+        return NO;
+    CGSWindowID windowID = [_connection windowIDForSurface: _focus];
+    return windowID != 0 && [(CGSWindowWayland *) [_connection windowForId: windowID] getPlacedLayerOrigin: origin];
+}
+
+- (void) beginPlacedPress {
+    if (![self getPlacedOriginOfFocus: &_pressOrigin])
+        return;
+    _placedPress = YES;
+    _pressMoved = _pressMovedRelatively = NO;
+    _pressGlobal = CGPointMake(_pressOrigin.x + _point.x, _pressOrigin.y + _point.y);
+    struct wl_proxy *manager = [_connection relativePointerManager];
+    if (manager == NULL)
+        return;
+    union wl_argument args[2] = {{.o = NULL}, {.o = (struct wl_object *) _pointer}};
+    _pressRelative = [_connection createObject: manager
+                                       opcode: WP_RELATIVE_POINTER_MANAGER_GET_RELATIVE_POINTER
+                                    interface: &zwp_relative_pointer_v1_interface
+                                    arguments: args
+                                         kind: CGSWaylandObjectRelativePointer
+                                       object: self];
+}
+
+- (void) endPlacedPress {
+    if (_pressRelative != NULL)
+        WaylandMarshal(_pressRelative, WP_RELATIVE_POINTER_DESTROY, NULL, WL_MARSHAL_FLAG_DESTROY,
+                       (union wl_argument[1]) {{.o = NULL}});
+    _pressRelative = NULL;
+    _placedPress = NO;
+}
+
+// The protocol has the pointer relative to the surface, and KWin measures it from where the surface is. sway measures it from
+// where the surface was at the press until the button is released. The relative motion, which is the same with both, shows
+// which it is once the window has moved. It is not used as the position itself: it goes on at the edge of the screen, and
+// there is none of a device that reports positions.
+- (void) checkPressedPoint {
+    CGPoint origin;
+    BOOL relative = _pressMovedRelatively;
+    _pressMovedRelatively = NO;
+    if (!_pressMoved || ![self getPlacedOriginOfFocus: &origin])
+        return;
+    _pressMoved = NO;
+    CGPoint now = CGPointMake(origin.x + _point.x, origin.y + _point.y);
+    CGPoint press = CGPointMake(_pressOrigin.x + _point.x, _pressOrigin.y + _point.y);
+    if (relative && !CGPointEqualToPoint(now, press)) {
+        BOOL fromPress = hypot(press.x - _pressGlobal.x, press.y - _pressGlobal.y) <
+                         hypot(now.x - _pressGlobal.x, now.y - _pressGlobal.y);
+        if (fromPress != _measuresFromPress) {
+            _measuresFromPress = fromPress;
+            [self noteGlobalLocation];
+        }
+    }
+    _pressGlobal = _measuresFromPress ? press : now;
+}
+
 #pragma mark - Posting
 
 // Where a point of a surface is in global coordinates: the framework that owns the surface says, and a
@@ -334,6 +398,8 @@ static BOOL sProcessLastGlobalValid;
     id<CGSNativeConnectionObserver> observer = [self observer];
     CGPoint global;
 
+    if (_placedPress && _measuresFromPress && surface == _focus)
+        return CGPointMake(_pressOrigin.x + point.x, _pressOrigin.y + point.y);
     if ([observer respondsToSelector: @selector(nativeConnectionGlobalLocation:ofSurface:point:)] &&
         [observer nativeConnectionGlobalLocation: &global ofSurface: surface point: point])
         return global;
@@ -376,7 +442,15 @@ static BOOL sProcessLastGlobalValid;
     if ([observer respondsToSelector: @selector(nativeConnectionWillPostWaylandPointerEvent:)] &&
         ![observer nativeConnectionWillPostWaylandPointerEvent: (struct __CGEvent *) event] && !overlay)
         CGEventSetIntegerValueField(event, kCGSEventTapsOnly, 1);
+    CGEventRef posted = NULL;
+    BOOL echo = CGSWaylandInputTakePointerEcho(event, _eventTime, &posted);
+    if (echo)
+        _CGSEventStreamBeginEcho(posted, CGEventGetType(event));
     _CGSEventStreamPost(event);
+    if (echo)
+        _CGSEventStreamEndEcho();
+    if (posted != NULL)
+        CFRelease(posted);
     CFRelease(event);
 }
 
@@ -419,7 +493,7 @@ static BOOL sProcessLastGlobalValid;
             _CGSEventStreamReleaseButtons();
         _grabGiven = NO;
         _wireFocus = (struct wl_proxy *) args[1].o;
-        [_connection pointerEnteredSurface: _wireFocus];
+        [_connection pointerEnteredSurface: _wireFocus pressed: NO];
         _wirePoint = CGPointMake(wl_fixed_to_double(args[2].f), wl_fixed_to_double(args[3].f));
         CGPoint local;
         struct wl_proxy *target = _pressed == 0
@@ -446,11 +520,16 @@ static BOOL sProcessLastGlobalValid;
         if ([observer respondsToSelector: @selector(nativeConnectionPointerEntered:serial:x:y:)])
             [observer nativeConnectionPointerEntered: _focus serial: _enterSerial x: _point.x y: _point.y];
         [self updatePointerLock];
+        // The compositor does not send a motion for the place where the pointer enters. A posted movement is an event.
+        if (_focus != NULL && CGSWaylandInputExpectsMotion([self globalLocationOfSurface: _focus point: _point],
+                                                           &_eventTime))
+            [self postMouseEventType: kCGEventMouseMoved button: 0 clickState: -1 deltaX: 0 deltaY: 0 serial: 0];
         break;
     }
 
     case WP_POINTER_EV_LEAVE:
         [self cancelFingerScroll];
+        [self endPlacedPress];
         _pressed = 0;
         _dragSerial = 0;
         [self setPressedNumbers: 0];
@@ -468,14 +547,17 @@ static BOOL sProcessLastGlobalValid;
         break;
 
     case WP_POINTER_EV_MOTION:
+        _eventTime = args[0].u;
         [self wireMotionToX: wl_fixed_to_double(args[1].f) y: wl_fixed_to_double(args[2].f)];
         break;
 
     case WP_POINTER_EV_BUTTON:
+        _eventTime = args[1].u;
         [self button: args[2].u pressed: args[3].u == WP_POINTER_BUTTON_STATE_PRESSED time: args[1].u serial: args[0].u];
         break;
 
     case WP_POINTER_EV_AXIS:
+        _eventTime = args[0].u;
         [self axis: args[1].u value: wl_fixed_to_double(args[2].f)];
         break;
 
@@ -500,6 +582,7 @@ static BOOL sProcessLastGlobalValid;
 
     case WP_POINTER_EV_FRAME:
         [self postPendingScroll];
+        [self checkPressedPoint];
         break;
     }
 }
@@ -589,6 +672,7 @@ static BOOL sProcessLastGlobalValid;
     BOOL wasLocated = _located;
 
     _point = CGPointMake(x, y);
+    _pressMoved = _placedPress;
     BOOL used = [observer respondsToSelector: @selector(nativeConnectionPointerMovedToX:y:)] &&
                 [observer nativeConnectionPointerMovedToX: x y: y];
     // The pointer over a window's own frame is the frame's, not the content's.
@@ -695,6 +779,8 @@ static BOOL sProcessLastGlobalValid;
     // The press goes to what is under the pointer now.
     if (pressed && _pressed == 0)
         [self retarget];
+    if (pressed)
+        [_connection pointerEnteredSurface: _wireFocus pressed: YES];
     if (_focus != NULL && serial != 0)
         [_connection inputPressedWithSerial: serial];
 
@@ -732,6 +818,8 @@ static BOOL sProcessLastGlobalValid;
 
     [self setButtonNumber: button pressed: pressed];
     if (pressed) {
+        if (_pressed == 0)
+            [self beginPlacedPress];
         _pressed |= mask;
         if (mask == 1)
             _leftPressSerial = serial;
@@ -761,6 +849,8 @@ static BOOL sProcessLastGlobalValid;
     default: type = pressed ? kCGEventOtherMouseDown : kCGEventOtherMouseUp; break;
     }
     [self postMouseEventType: type button: button clickState: clickState deltaX: 0 deltaY: 0 serial: pressed ? serial : 0];
+    if (_pressed == 0)
+        [self endPlacedPress];
 }
 
 #pragma mark - Relative mouse, warp and the hidden cursor
@@ -942,6 +1032,11 @@ static const NSTimeInterval kWarpLockHold = 0.25;
         else if (proxy == _warpRelative && _warpLockActive)
             // The lock holds the compositor's pointer still: the pointer of the application moves by the motion.
             [self motionToX: _point.x + wl_fixed_to_double(args[2].f) y: _point.y + wl_fixed_to_double(args[3].f)];
+        else if (proxy == _pressRelative) {
+            _pressMovedRelatively = YES;
+            _pressGlobal = CGPointMake(_pressGlobal.x + wl_fixed_to_double(args[2].f),
+                                       _pressGlobal.y + wl_fixed_to_double(args[3].f));
+        }
         break;
     case CGSWaylandObjectWarpLock:
         if (proxy == _warpLock)

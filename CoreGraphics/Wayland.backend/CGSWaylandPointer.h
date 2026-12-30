@@ -67,6 +67,8 @@ struct wl_proxy;
     // waits for the enter that usually follows, as the observer already is where that will be.
     BOOL _redirected, _leavePending;
     uint32_t _enterSerial;
+    // When the latest motion, button or axis event happened, in milliseconds of the compositor's clock.
+    uint32_t _eventTime;
     // The serial of the latest button press while a button is still down in a surface of the process, 0 otherwise: what a
     // drag that starts from the press is tied to.
     uint32_t _dragSerial;
@@ -126,6 +128,13 @@ struct wl_proxy;
     // pointer, held while the application keeps warping. _point is where the pointer is in the meantime.
     struct wl_proxy *_warpLock, *_warpRelative, *_warpSurface;
     BOOL _warpLockActive;
+    // While a button is held in a kCGSToplevelKindPlaced window, which the application may move with the pointer: where the
+    // window was at the press, and where the relative motion since puts the pointer (see -checkPressedPoint).
+    BOOL _placedPress, _pressMoved, _pressMovedRelatively;
+    CGPoint _pressOrigin, _pressGlobal;
+    struct wl_proxy *_pressRelative;
+    // The compositor measures the pointer from where the surface was at the press for as long as a button is held.
+    BOOL _measuresFromPress;
     // What the pointer shows (see CGSWaylandCursor.h).
     CGSWaylandCursor *_cursorObject;
 }
