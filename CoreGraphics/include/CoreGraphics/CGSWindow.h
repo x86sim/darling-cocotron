@@ -192,7 +192,7 @@ typedef struct {
 	uint8_t onScreen;
 	uint8_t yUp;                // y is the window's lower edge, up from the bottom of the main display
 	uint8_t sharing;            // CGWindowSharingType
-	uint8_t unused;
+	uint8_t ignoresMouse;       // -ignoresMouse
 } CGSWindowListing;
 
 @interface CGSWindow : NSObject {
@@ -268,6 +268,9 @@ typedef struct {
 // resizes it. A zero or very large extent is no limit in that dimension; limits that are both absent
 // leave the size free.
 -(CGError) setToplevelMinimumSize:(CGSize) minimum maximumSize:(CGSize) maximum;
+// The ratio of width to height the window system's manager keeps when the user resizes the window, of the size
+// less `base` (in points); a zero ratio is none. It takes effect with the next -setToplevelMinimumSize:maximumSize:.
+-(CGError) setToplevelAspectRatio:(CGSize) ratio baseSize:(CGSize) base;
 // The window's opacity, 0 to 1, for a window system that composites windows. Also for the windows of
 // CGSNewWindow (CGSSetWindowAlpha).
 -(CGError) setToplevelAlpha:(CGFloat) alpha;
@@ -546,6 +549,8 @@ typedef struct {
 // Sets the style bits (kCGSWindowStyle...). The backends override it to apply them to their
 // windows (it may be called before the window is first ordered in, and again later).
 -(CGError) setStyle:(uint32_t) styleFlags;
+// Whether pointer input goes to what is below the window, by its style or -setToplevelIgnoresMouseEvents:.
+-(BOOL) ignoresMouse;
 // The window that owns this one in the sense of the application's own window manager (0: none): a floating or utility
 // window of a document window, or any other window of a classic program that keeps its windows together. A window system
 // that gives a client no way to place windows may show the window attached to its owner (see CGSToplevelHints.owned).

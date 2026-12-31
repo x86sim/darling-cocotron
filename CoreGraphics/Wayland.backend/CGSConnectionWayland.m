@@ -34,6 +34,7 @@
 #import "CGSWaylandPortalShortcuts.h"
 #import "CGSWaylandOutputManager.h"
 #import "CGSWindowWayland.h"
+#import "../CGEventObjC.h"
 #import "WaylandColor.h"
 #if __BLOCKS__
 #import <IOKit/pwr_mgt/IOPMLib.h>
@@ -153,6 +154,9 @@ static int CGSWaylandDispatchEvent(const void *kind, void *proxy, uint32_t opcod
             case CGSWaylandObjectFrameCallback:
                 [(CGSWindowWayland *) object frameCallbackDone: (struct wl_proxy *) proxy];
                 break;
+            case CGSWaylandObjectWarpSync:
+                [(CGSWaylandPointer *) object warpAnswered];
+                break;
             case CGSWaylandObjectLayerPlaceSync:
                 [(CGSWindowWayland *) object layerPlaceTaken: (struct wl_proxy *) proxy];
                 break;
@@ -225,7 +229,6 @@ static int CGSWaylandDispatchEvent(const void *kind, void *proxy, uint32_t opcod
                 break;
             case CGSWaylandObjectLockedPointer:
             case CGSWaylandObjectRelativePointer:
-            case CGSWaylandObjectWarpLock:
                 [(CGSWaylandPointer *) object lockEvent: opcode kind: objectKind proxy: (struct wl_proxy *) proxy arguments: args];
                 break;
             case CGSWaylandObjectDragSource:
@@ -306,12 +309,23 @@ static int CGSWaylandDispatch(const void *kind, void *proxy, uint32_t opcode,
 - (void) releaseKeyboard;
 - (CGSWaylandPortalShortcuts *) portalShortcuts;
 - (void) removeHotKeyWithUID: (int) uid notifyPortal: (BOOL) notify;
+- (void) runQueuedPass;
 @end
 
 static void socketCallback(CFSocketRef socket, CFSocketCallBackType type,
                            CFDataRef address, const void *data, void *info)
 {
-    [(CGSConnectionWayland *) info processPendingEvents];
+    @try {
+        [(CGSConnectionWayland *) info processPendingEvents];
+    } @catch (id exception) {
+        // The exception goes on to the caller of the run loop. The socket enables its callback again only after a return.
+        CFSocketEnableCallBacks(socket, kCFSocketReadCallBack);
+        @throw;
+    }
+}
+
+static void queuedPassCallback(void *info) {
+    [(CGSConnectionWayland *) info runQueuedPass];
 }
 
 // One registered global hot key
@@ -473,6 +487,13 @@ static const CGEventFlags kHotKeyModifierMask =
         return nil;
     }
     CFRunLoopAddSource(CFRunLoopGetMain(), _source, kCFRunLoopCommonModes);
+    CFRunLoopSourceContext queuedContext = {.version = 0, .info = self, .perform = queuedPassCallback};
+    // After the connection's own source, when both are due.
+    _queuedSource = CFRunLoopSourceCreate(kCFAllocatorDefault, 1, &queuedContext);
+    CFRunLoopAddSource(CFRunLoopGetMain(), _queuedSource, kCFRunLoopCommonModes);
+    // The setup above may have queued work already.
+    if (_afterDispatchRunQueued)
+        [self signalQueuedPass];
 
     // Another process asks for the activation of this one's windows with a libnotify notification named
     // after this process (see _CGSActivateProcess). Only the process can ask the compositor for it, with
@@ -487,7 +508,12 @@ static const CGEventFlags kHotKeyModifierMask =
     __block CGSConnectionWayland *connection = self;
     _activationRegistered = notify_register_dispatch(notificationName, &_activationNotifyToken,
                                                      dispatch_get_main_queue(),
-                                                     ^(int ignored) { [connection activationRequested]; }) ==
+                                                     ^(int ignored) {
+                                                         [connection performAfterDispatchTarget: connection
+                                                                                         action: @selector(activationRequested)
+                                                                                         object: nil
+                                                                                          other: nil];
+                                                     }) ==
                             NOTIFY_STATUS_OK;
 #else
     _activationRegistered = [self observeActivationRequests: notificationName];
@@ -567,6 +593,10 @@ static const CGEventFlags kHotKeyModifierMask =
     if (_source != NULL) {
         CFRunLoopRemoveSource(CFRunLoopGetMain(), _source, kCFRunLoopCommonModes);
         CFRelease(_source);
+    }
+    if (_queuedSource != NULL) {
+        CFRunLoopSourceInvalidate(_queuedSource);
+        CFRelease(_queuedSource);
     }
     if (_cfSocket != NULL) {
         CFSocketInvalidate(_cfSocket);
@@ -786,6 +816,10 @@ static const CGEventFlags kHotKeyModifierMask =
     _dispatching = NO;
     // What runs from here is allowed to raise; the hardware state must still be read afterwards.
     @try {
+        if (_layoutChanged) {
+            _layoutChanged = NO;
+            [self displayLayoutChanged];
+        }
         [self runAfterDispatchBlocks];
 
         // What the framework with the windows lives on the same connection: every listener of every
@@ -849,23 +883,29 @@ static const CGEventFlags kHotKeyModifierMask =
     if (_refreshFinishQueued)
         return;
     _refreshFinishQueued = YES;
-#if __BLOCKS__
-    dispatch_async(dispatch_get_main_queue(), ^{
-        self->_refreshFinishQueued = NO;
-        [self processPendingEvents];
-    });
-#else
-    [self performSelectorOnMainThread: @selector(refreshFinished) withObject: nil waitUntilDone: NO
-                                modes: [NSArray arrayWithObject: NSRunLoopCommonModes]];
-#endif
+    [self signalQueuedPass];
 }
 
-#if !__BLOCKS__
-- (void) refreshFinished {
-    _refreshFinishQueued = NO;
-    [self processPendingEvents];
+// What was queued runs in the framework above and in the program, which may raise. The run loop runs it, as it does for the
+// events that arrive on the connection, so that an exception reaches the caller of the run loop (NSApplication reports it and
+// goes on). libdispatch ends the process for one that leaves a block of the main queue.
+- (void) signalQueuedPass {
+    if (_queuedSource == NULL)
+        return;
+    CFRunLoopSourceSignal(_queuedSource);
+    CFRunLoopWakeUp(CFRunLoopGetMain());
 }
-#endif
+
+- (void) runQueuedPass {
+    BOOL events = _refreshFinishQueued;
+
+    _refreshFinishQueued = NO;
+    __atomic_store_n(&_afterDispatchRunQueued, NO, __ATOMIC_RELEASE);
+    if (events)
+        [self processPendingEvents];
+    else
+        [self runAfterDispatchBlocks];
+}
 
 + (int) nativeConnectionKind {
     return CGSNativeConnectionKindWayland;
@@ -873,11 +913,20 @@ static const CGEventFlags kHotKeyModifierMask =
 
 #pragma mark - After the dispatch
 
+// Protects _afterDispatch, which any thread may add to and the main thread empties. Held for the change of the array only,
+// never while a queued call runs or is released.
+static pthread_mutex_t afterDispatchLock = PTHREAD_MUTEX_INITIALIZER;
+
 #if __BLOCKS__
 - (void) performAfterDispatch: (void (^)(void)) block {
-    [_afterDispatch addObject: [[block copy] autorelease]];
-    // Outside a dispatch nothing would run the block before the compositor sends something.
-    if (!_dispatching)
+    block = [block copy];
+    pthread_mutex_lock(&afterDispatchLock);
+    [_afterDispatch addObject: block];
+    pthread_mutex_unlock(&afterDispatchLock);
+    [block release];
+    // Outside a dispatch nothing would run the block before the compositor sends something. The main thread dispatches; it
+    // may already be past its queue when another thread adds to it.
+    if (!_dispatching || !pthread_main_np())
         [self scheduleAfterDispatchRun];
 }
 #endif
@@ -887,41 +936,29 @@ static const CGEventFlags kHotKeyModifierMask =
                                                                            action: action
                                                                            object: object
                                                                             other: other];
+    pthread_mutex_lock(&afterDispatchLock);
     [_afterDispatch addObject: call];
+    pthread_mutex_unlock(&afterDispatchLock);
     [call release];
-    if (!_dispatching)
+    if (!_dispatching || !pthread_main_np())
         [self scheduleAfterDispatchRun];
 }
 
 - (void) scheduleAfterDispatchRun {
-    if (_afterDispatchRunQueued)
+    if (__atomic_exchange_n(&_afterDispatchRunQueued, YES, __ATOMIC_ACQ_REL))
         return;
-    _afterDispatchRunQueued = YES;
-#if __BLOCKS__
-    dispatch_async(dispatch_get_main_queue(), ^{
-      self->_afterDispatchRunQueued = NO;
-      [self runAfterDispatchBlocks];
-    });
-#else
-    [self performSelectorOnMainThread: @selector(afterDispatchRunFired) withObject: nil waitUntilDone: NO
-                                modes: [NSArray arrayWithObject: NSRunLoopCommonModes]];
-#endif
+    [self signalQueuedPass];
 }
-
-#if !__BLOCKS__
-- (void) afterDispatchRunFired {
-    _afterDispatchRunQueued = NO;
-    [self runAfterDispatchBlocks];
-}
-#endif
 
 // Runs the blocks that were queued before this pass. Blocks queued by those blocks wait for the next run loop
 // iteration, so that work which keeps queueing more work cannot keep the main thread here and starve the run loop.
 - (void) runAfterDispatchBlocks {
-    if ([_afterDispatch count] == 0)
+    pthread_mutex_lock(&afterDispatchLock);
+    NSArray *blocks = [_afterDispatch count] > 0 ? [_afterDispatch copy] : nil;
+    [_afterDispatch removeAllObjects]; // the copy keeps them
+    pthread_mutex_unlock(&afterDispatchLock);
+    if (blocks == nil)
         return;
-    NSArray *blocks = [_afterDispatch copy];
-    [_afterDispatch removeAllObjects];
     NSUInteger next = 0, count = [blocks count];
     @try {
         while (next < count) {
@@ -936,12 +973,15 @@ static const CGEventFlags kHotKeyModifierMask =
         }
     } @finally {
         // After a call that raised, the ones behind it still have to run: a window's configure may be among them.
+        pthread_mutex_lock(&afterDispatchLock);
         if (next < count)
             [_afterDispatch replaceObjectsInRange: NSMakeRange(0, 0)
                              withObjectsFromArray: blocks
                                             range: NSMakeRange(next, count - next)];
+        BOOL more = [_afterDispatch count] > 0;
+        pthread_mutex_unlock(&afterDispatchLock);
         [blocks release];
-        if ([_afterDispatch count] > 0)
+        if (more)
             [self scheduleAfterDispatchRun];
     }
 }
@@ -1116,9 +1156,25 @@ static const int kActivationTokenTimeoutMs = 100;
     return requested;
 }
 
-- (BOOL) requestActivationOfWindow: (CGSWindowWayland *) window from: (CGSWindowWayland *) requester {
-    if (_activation == NULL || _activationToken != NULL || window == nil || window->_surface == NULL)
+- (BOOL) requestRestoreOfWindow: (CGSWindowWayland *) window {
+    if (_activationToken != NULL || ![self requestActivationOfWindow: window])
         return NO;
+    _activationRestores = YES;
+    return YES;
+}
+
+- (BOOL) requestActivationOfWindow: (CGSWindowWayland *) window from: (CGSWindowWayland *) requester {
+    if (_activation == NULL || window == nil || window->_surface == NULL)
+        return NO;
+    // A token is not made for a certain window. The window that is asked for last gets the one that is on its way.
+    if (_activationToken != NULL) {
+        if (_activationRestores)
+            return NO;
+        [window retain];
+        [_activationWindow release];
+        _activationWindow = window;
+        return YES;
+    }
     union wl_argument none[1] = {{.o = NULL}};
     _activationToken = [self createObject: _activation
                                    opcode: WP_ACTIVATION_GET_TOKEN
@@ -1154,6 +1210,7 @@ static const int kActivationTokenTimeoutMs = 100;
     }
     [_activationWindow release];
     _activationWindow = nil;
+    _activationRestores = NO;
 }
 
 - (void) activationTokenDone: (const char *) token {
@@ -1623,7 +1680,7 @@ static const CFTimeInterval kInputSerialGrace = 1.0;
 - (void) waylandColorManagerOutputInfoChanged: (WaylandColorManager *) manager {
     (void) manager;
     [self invalidateScreens];
-    [self displayLayoutChanged];
+    _layoutChanged = YES; // the program's callbacks are told after the dispatch
     id observer = [CGSConnection nativeObserver];
     if ([observer respondsToSelector: @selector(nativeConnectionDisplayColorSpaceChanged)])
         [observer nativeConnectionDisplayColorSpaceChanged];
@@ -1648,11 +1705,10 @@ static const CFTimeInterval kInputSerialGrace = 1.0;
 
 // What changed in the outputs is a change of the displays, for the callbacks once the setup is over.
 - (void) outputsChanged {
-    if (_setupDone) {
-        [self displayLayoutChanged];
-        _layoutChangedForObserver = YES;
-    } else
-        [self invalidateScreens];
+    [self invalidateScreens];
+    // The program's callbacks are told after the dispatch (see -processPendingEvents).
+    if (_setupDone)
+        _layoutChanged = _layoutChangedForObserver = YES;
 }
 
 - (void) publishOutput: (CGSWaylandOutput *) output {
@@ -2174,11 +2230,28 @@ static BOOL ProcessHoldsDisplaySleepAssertion(void) {
         [_pointerDecoder performSelectorOnMainThread: @selector(updatePointerLock) withObject: nil waitUntilDone: NO];
 }
 
+- (void) frameChangedOfSurface: (struct wl_proxy *) surface {
+    if ([NSThread isMainThread])
+        [(CGSWaylandPointer *) _pointerDecoder frameChangedOfSurface: surface];
+    else
+        [_pointerDecoder performSelectorOnMainThread: @selector(noteWarpReach) withObject: nil waitUntilDone: NO];
+}
+
 - (CGError) warpPointerToPoint: (CGPoint) point {
-    if ([NSThread isMainThread]) {
+    BOOL main = [NSThread isMainThread];
+    if (main)
         [self carryOutPendingWarp];
-        return [(CGSWaylandPointer *) _pointerDecoder warpToGlobalPoint: point];
+    // Where no window of the process has the pointer, only the desktop can move it, once the user has allowed that to
+    // the process. A warp does not ask the user: many programs warp and never post an event.
+    if (CGSWaylandInputHasPointer() && [(CGSWaylandPointer *) _pointerDecoder warpIsOutOfReach: point]) {
+        free(__atomic_exchange_n(&_pendingWarp, NULL, __ATOMIC_ACQ_REL));
+        NSArray<CGSScreen *> *screens = [self createScreens];
+        BOOL moved = CGSWaylandInputMovePointer(point, screens);
+        [screens release];
+        return moved ? kCGErrorSuccess : kCGErrorCannotComplete;
     }
+    if (main)
+        return [(CGSWaylandPointer *) _pointerDecoder warpToGlobalPoint: point];
     // The main thread carries out a warp of another one. It may be waiting for that one, so it is not waited for:
     // success says that the warp was taken, not that the pointer could be moved. Of several, the last one counts.
     // GUESS: what macOS returns for a warp of another thread that cannot be carried out.
@@ -2197,7 +2270,7 @@ static BOOL ProcessHoldsDisplaySleepAssertion(void) {
         return;
     CGPoint point = *target;
     free(target);
-    [(CGSWaylandPointer *) _pointerDecoder warpToGlobalPoint: point];
+    [self warpPointerToPoint: point];
 }
 
 // The windows are ordered from any thread; the lock is made on the one that reads the connection.
@@ -2606,17 +2679,17 @@ static BOOL ProcessHoldsDisplaySleepAssertion(void) {
 }
 
 - (BOOL) postEventToWindowSystem: (CGEventRef) event {
-    // A scroll event that was not given a location has the one where the pointer was seen last, or none. Not asked of
-    // the others: it can take a round trip to the compositor.
-    BOOL placed = YES;
-    if (CGEventGetType(event) == kCGEventScrollWheel) {
-        CGPoint location = CGEventGetLocation(event), last;
-        placed = location.x != CGFLOAT_MAX &&
-            !([(CGSWaylandPointer *) _pointerDecoder getLastGlobalLocation: &last] && CGPointEqualToPoint(location, last));
-    }
     // The thread that posts need not have an autorelease pool.
     NSArray<CGSScreen *> *screens = [self createScreens];
-    BOOL taken = CGSWaylandInputPost(event, screens, placed, [self keyboardFocus] != NULL);
+    // A warp that the main thread has not carried out yet comes before the event. A mouse event moves the pointer to its
+    // own place, so that the warp is over.
+    if (__atomic_load_n(&_pendingWarp, __ATOMIC_RELAXED) != NULL && CGSWaylandInputHasPointer() && [self mouseAssociated]) {
+        CGPoint *target = __atomic_exchange_n(&_pendingWarp, NULL, __ATOMIC_ACQ_REL);
+        if (target != NULL && _CGEventClassOfType(CGEventGetType(event)) != CGEventClassMouse)
+            CGSWaylandInputMovePointer(*target, screens);
+        free(target);
+    }
+    BOOL taken = CGSWaylandInputPost(event, screens, [self keyboardFocus] != NULL);
     [screens release];
     return taken;
 }
@@ -2866,6 +2939,10 @@ static NSInteger compareWindowListOrder(id a, id b, void *context) {
     // process's windows come first, and a lookup by location finds them first.
     [self addSharedWindowDescriptionsTo: result];
     return result;
+}
+
+- (BOOL) windowIgnoresMouse: (CGSWindowID) winId {
+    return [super windowIgnoresMouse: winId] || [self sharedWindowIgnoresMouse: winId];
 }
 
 - (CGSWindow *) newToplevelWindowWithAttributes: (const CGSToplevelAttributes *) attributes {
