@@ -548,7 +548,12 @@ static NSMutableDictionary *cellClassDictionary = nil;
 }
 
 - (void) setLineBreakMode: (NSLineBreakMode) lineBreakMode {
+    BOOL changed = [_cell lineBreakMode] != lineBreakMode;
+
     [_cell setLineBreakMode: lineBreakMode];
+    if (changed)
+        [self invalidateIntrinsicContentSize];
+    [self setNeedsDisplay: YES];
 }
 
 - (void) setUsesSingleLineMode: (BOOL) flag {
@@ -897,7 +902,12 @@ static NSMutableDictionary *cellClassDictionary = nil;
 }
 
 - (NSSize) intrinsicContentSize {
-    NSSize size = [[self cell] cellSize];
+    NSCell *cell = [self cell];
+
+    if (cell == nil)
+        return [super intrinsicContentSize];
+
+    NSSize size = [cell cellSize];
     NSEdgeInsets insets = [self alignmentRectInsets];
 
     size.width = MAX(size.width - insets.left - insets.right, 0);

@@ -1054,7 +1054,7 @@ void _CALayerSetValue(CALayer *self, NSString *key, id value) {
     NS_EXTRA(CALayer, self)->_shadowPathIsBounds = NO;
     NS_EXTRA(CALayer, self)->_hasBeenCommitted = NO;
     NS_EXTRA(CALayer, self)->_punchoutShadow = NO;
-    NS_EXTRA(CALayer, self)->_margin = CGSizeZero;
+    NS_EXTRA(CALayer, self)->_layerMargin = CGSizeZero;
     NS_EXTRA(CALayer, self)->_shadowColor = CGColorCreateGenericRGB(0, 0, 0, 1);
     NS_EXTRA(CALayer, self)->_shadowOpacity = 0;
     NS_EXTRA(CALayer, self)->_shadowRadius = 3;
@@ -1978,11 +1978,11 @@ static void replaceColor(CGColorRef *slot, CGColorRef value) {
 // layout effects have not been measured on real macOS yet.
 // Test: tests/quartzcore-layer-margin.m.
 - (CGSize) margin {
-    return NS_EXTRA(CALayer, self)->_margin;
+    return NS_EXTRA(CALayer, self)->_layerMargin;
 }
 
 - (void) setMargin: (CGSize) value {
-    NS_EXTRA(CALayer, self)->_margin = value;
+    NS_EXTRA(CALayer, self)->_layerMargin = value;
 }
 
 - (BOOL) isHidden {
@@ -2282,8 +2282,11 @@ static size_t pixelsForLength(CGFloat length, CGFloat scale) {
             NULL, width, height, 8, 0, colorSpace,
             kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Host);
     CGColorSpaceRelease(colorSpace);
-    if (context == NULL)
+    if (context == NULL) {
+        // Too large for a bitmap: like an empty layer, it is not drawn and keeps no earlier contents (macOS 26.7.3).
+        [self setContents: nil];
         return;
+    }
 
     CGContextClearRect(context, CGRectMake(0, 0, width, height));
     // Layer coordinates: the extent's origin (the bounds origin, unless the layer
@@ -3661,6 +3664,10 @@ static void makeLayerDefaults(void) {
                     flipped: (BOOL) flipped
 {
     return [self _drawLayerContents: bounds opacity: opacity];
+}
+
+- (unsigned long) _drawnContentsState {
+    return 0;
 }
 
 - (NSString *) contentsSwizzle {
