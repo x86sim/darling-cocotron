@@ -30,6 +30,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 #import <AppKit/NSRaise.h>
 #import <AppKit/NSStringDrawer.h>
 #import <AppKit/NSStringDrawing.h>
+#import <AppKit/NSTextField.h>
 #import <AppKit/NSTextFieldCell.h>
 #import <AppKit/NSTextView+Placeholder.h>
 #import <Foundation/NSKeyedArchiver.h>
@@ -242,12 +243,14 @@ NS_EXTRA_SYNTHESIZE_COPY(NSTextFieldCell, allowedInputSourceLocales, _allowedInp
     value = [value copy];
     [NS_EXTRA(NSTextFieldCell, self)->_placeholder release];
     NS_EXTRA(NSTextFieldCell, self)->_placeholder = value;
+    [self _setPlaceholderOfFieldEditor: [self _fieldEditorInView: [self controlView]]];
 }
 
 - (void) setPlaceholderAttributedString: (NSAttributedString *) value {
     value = [value copy];
     [NS_EXTRA(NSTextFieldCell, self)->_placeholder release];
     NS_EXTRA(NSTextFieldCell, self)->_placeholder = value;
+    [self _setPlaceholderOfFieldEditor: [self _fieldEditorInView: [self controlView]]];
 }
 
 // titleRectForBounds is not used for generating the value rect in a text field
@@ -551,26 +554,42 @@ static BOOL drawsOpaqueBackground(NSTextFieldCell *cell) {
     return placeString;
 }
 
+// The field editor shown over this cell in the given view, or nil.
+- (NSText *) _fieldEditorInView: (NSView *) view {
+    if (![view isKindOfClass: [NSTextField class]] || [(NSTextField *) view cell] != self)
+        return nil;
+    NSText *editor = [(NSTextField *) view currentEditor];
+    return [editor isDescendantOf: view] ? editor : nil;
+}
+
 // While the field is edited, the field editor covers the cell; it shows the placeholder while
 // the text is empty, as the cell does.
+- (void) _setPlaceholderOfFieldEditor: (NSText *) editor {
+    if (![editor isKindOfClass: [NSTextView class]])
+        return;
+    NSMutableAttributedString *placeholder = [[[self _placeholderToDrawWithValue: [[[NSAttributedString alloc] init] autorelease]] mutableCopy] autorelease];
+    if (placeholder != nil && ![NS_EXTRA(NSTextFieldCell, self)->_placeholder isKindOfClass: [NSAttributedString class]]) {
+        // in the editor's font and alignment, where the text being typed appears
+        NSMutableParagraphStyle *style = [[[NSParagraphStyle defaultParagraphStyle] mutableCopy] autorelease];
+        [style setAlignment: [self alignment]];
+        [style setBaseWritingDirection: [self baseWritingDirection]];
+        [placeholder addAttribute: NSFontAttributeName value: [self font] range: NSMakeRange(0, [placeholder length])];
+        [placeholder addAttribute: NSParagraphStyleAttributeName value: style range: NSMakeRange(0, [placeholder length])];
+    }
+    [(NSTextView *) editor _setPlaceholderForEmptyText: placeholder];
+}
+
 - (NSText *) setUpFieldEditorAttributes: (NSText *) editor {
     editor = [super setUpFieldEditorAttributes: editor];
-    if ([editor isKindOfClass: [NSTextView class]]) {
-        NSMutableAttributedString *placeholder = [[[self _placeholderToDrawWithValue: [[[NSAttributedString alloc] init] autorelease]] mutableCopy] autorelease];
-        if (placeholder != nil && ![NS_EXTRA(NSTextFieldCell, self)->_placeholder isKindOfClass: [NSAttributedString class]]) {
-            // in the editor's font and alignment, where the text being typed appears
-            NSMutableParagraphStyle *style = [[[NSParagraphStyle defaultParagraphStyle] mutableCopy] autorelease];
-            [style setAlignment: [self alignment]];
-            [style setBaseWritingDirection: [self baseWritingDirection]];
-            [placeholder addAttribute: NSFontAttributeName value: [self font] range: NSMakeRange(0, [placeholder length])];
-            [placeholder addAttribute: NSParagraphStyleAttributeName value: style range: NSMakeRange(0, [placeholder length])];
-        }
-        [(NSTextView *) editor _setPlaceholderForEmptyText: placeholder];
-    }
+    [self _setPlaceholderOfFieldEditor: editor];
     return editor;
 }
 
 - (void) drawInteriorWithFrame: (NSRect) frame inView: (NSView *) control {
+    // The field editor of an edited field shows the text or placeholder, and may draw no background to hide a second copy.
+    if ([self _fieldEditorInView: control] != nil)
+        return;
+
     // Subclasses such as token field cells reserve interior space by overriding -drawingRectForBounds:
     // without overriding -titleRectForBounds: (observed on macOS 26.1: -drawInteriorWithFrame:inView:,
     // -editWithFrame:..., and -selectWithFrame:... call -drawingRectForBounds: and not -titleRectForBounds:).
@@ -635,8 +654,13 @@ static BOOL drawsOpaqueBackground(NSTextFieldCell *cell) {
     [[control graphicsStyle] drawTextFieldBorderInRect: frame bezeledNotLine: YES enabled: [self isEnabled]];
 }
 
+// Where the bezel is drawn in the frame
+- (NSRect) _bezelRectForFrame: (NSRect) frame inView: (NSView *) control {
+    return [self bezelStyle] == NSTextFieldRoundedBezel ? [self _aquaRoundedBezelRectForFrame: frame inView: control] : frame;
+}
+
 - (void) drawWithFrame: (NSRect) frame inView: (NSView *) control {
-    // What the background fills inside the border.
+    // What the background fills inside a border that is not a bezel.
     NSRect backRect = frame;
 
     _controlView = control;
@@ -646,7 +670,6 @@ static BOOL drawsOpaqueBackground(NSTextFieldCell *cell) {
         default:
         case NSTextFieldSquareBezel:
             [self _drawSquareBezelInRect: frame inView: control];
-            backRect = NSInsetRect(frame, 2, 2);
             break;
 
         case NSTextFieldRoundedBezel:
@@ -671,12 +694,14 @@ static BOOL drawsOpaqueBackground(NSTextFieldCell *cell) {
     }
 
     if ([self drawsBackground]) {
-        if (!([self isBezeled] &&
-              [self bezelStyle] == NSTextFieldRoundedBezel) &&
-            !NSIsEmptyRect(backRect)) {
-            NSColor *color = (_backgroundColor == nil) ? [NSColor controlColor]
-                                                       : _backgroundColor;
+        NSColor *color = (_backgroundColor == nil) ? [NSColor controlColor] : _backgroundColor;
 
+        if ([self isBezeled])
+            [[control graphicsStyle] drawTextFieldBackground: color
+                                                     inFrame: frame
+                                                   bezelRect: [self _bezelRectForFrame: frame inView: control]
+                                                     rounded: [self bezelStyle] == NSTextFieldRoundedBezel];
+        else if (!NSIsEmptyRect(backRect)) {
             [color setFill];
             NSRectFillUsingOperation(backRect, NSCompositeSourceOver);
         }
