@@ -625,15 +625,20 @@ static pthread_mutex_t sDrawnLock = PTHREAD_MUTEX_INITIALIZER;
 // is handled answers the new size.
 - (void) syncBeforeSizeCommit {
     union wl_argument args[1] = {{.o = NULL}};
+    // The main thread dispatches the answer, and libwayland drops the event of a proxy that has no dispatcher yet. Off the
+    // main thread, the answer is not read before the proxy has one.
+    struct wl_display *display = _waylandConnection->_wlDisplay;
+    struct wl_event_queue *held = [_waylandConnection holdEventReading];
     pthread_mutex_lock(&sSizeSyncLock);
     [self forgetSizeSync];
-    _uiSizeSync = [_waylandConnection createObject: (struct wl_proxy *) _waylandConnection->_wlDisplay
+    _uiSizeSync = [_waylandConnection createObject: (struct wl_proxy *) display
                                             opcode: WP_DISPLAY_SYNC
                                          interface: &wl_callback_interface
                                          arguments: args
                                               kind: CGSWaylandObjectSizeSync
                                             object: self];
     pthread_mutex_unlock(&sSizeSyncLock);
+    [_waylandConnection letEventsBeRead: held];
 }
 
 - (void) forgetSizeSync {

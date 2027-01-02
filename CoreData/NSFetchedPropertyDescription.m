@@ -18,6 +18,8 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 #import <CoreData/NSFetchedPropertyDescription.h>
 #import <CoreData/NSFetchRequest.h>
+#import <Foundation/NSCoder.h>
+#import <Foundation/NSObjCRuntime.h>
 #import "NSPropertyDescription-Private.h"
 
 @implementation NSFetchedPropertyDescription
@@ -25,6 +27,21 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 - (void) dealloc {
     [_fetchRequest release];
     [super dealloc];
+}
+
+// The key under which the keyed archives of models hold the request, as read from one made on macOS 26.7.3.
+// Test: tests/coredata-fetched-property.m
+- initWithCoder: (NSCoder *) coder {
+    [super initWithCoder: coder];
+    _fetchRequest = [[coder decodeObjectForKey: @"NSFetchRequest"] retain];
+    if (_fetchRequest == nil)
+        NSLog(@"CoreData: warning: the fetched property %@ was decoded without a fetch request", [self name]);
+    return self;
+}
+
+- (void) encodeWithCoder: (NSCoder *) coder {
+    [self _encodePropertyWithCoder: coder];
+    [coder encodeObject: _fetchRequest forKey: @"NSFetchRequest"];
 }
 
 - (id) copyWithZone: (NSZone *) zone {
