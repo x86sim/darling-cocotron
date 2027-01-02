@@ -1078,7 +1078,7 @@ static BOOL isRecent(uint64_t since) {
                           : menu ? kCGSToplevelKindDropdownMenu : kCGSToplevelKindPopupMenu,
         .transientFor = parent != nil ? parent->_cgsWindow : owner != nil ? owner->_cgsWindow : nil,
         .owned = owner != nil,
-        .ownedRect = owner != nil ? [self surfaceRectForAttachment] : CGRectNull,
+        .ownedRect = owner != nil ? [self surfaceRectForAttachmentTo: owner] : CGRectNull,
         .aboveFullscreen = _mappedAboveFullscreen,
         .acceptsKeyboardInput = layerRole && ![self isMenuBar] &&
                                 ([_delegate canBecomeKeyWindow] || [(NSWindow *) _delegate isKeyWindow]),
@@ -1137,9 +1137,16 @@ static BOOL isRecent(uint64_t since) {
 
 // The window's whole surface once it is attached to its owner: the frame with the frame the client draws around it, in the same
 // space as the frame.
-- (CGRect) surfaceRectForAttachment {
+// Whether this window is a sheet and `owner` the window it hangs from.
+- (BOOL) isSheetOf: (WaylandWindow *) owner {
+    return owner != nil && [_delegate respondsToSelector: @selector(isSheet)] && [(NSWindow *) _delegate isSheet] &&
+           owner == [[(NSWindow *) _delegate sheetParent] _platformWindow];
+}
+
+// Where the surface of the window is when it is attached to `owner`: a sheet hanging from its window has no frame.
+- (CGRect) surfaceRectForAttachmentTo: (WaylandWindow *) owner {
     NSRect frame = _frame;
-    if ([self hasTitlebar] && ![self wantsChromeless])
+    if (![self isSheetOf: owner] && [self hasTitlebar] && ![self wantsChromeless])
         frame = NSMakeRect(frame.origin.x - WaylandBorder, frame.origin.y - WaylandBorder,
                            frame.size.width + 2 * WaylandBorder, frame.size.height + 2 * WaylandBorder + WaylandTitleHeight);
     return NSRectToCGRect(frame);
@@ -1155,10 +1162,29 @@ static BOOL isRecent(uint64_t since) {
         return nil;
     for (WaylandWindow *candidate in [_display levelParentCandidatesForWindow: self]) {
         if ([(CGSWindowWayland *) _cgsWindow canShowAsSubsurfaceOf: candidate->_cgsWindow
-                                                      surfaceRect: [self surfaceRectForAttachment]])
+                                                      surfaceRect: [self surfaceRectForAttachmentTo: candidate]] &&
+            ![self mustBeInFrontOfAWindowOver: candidate])
             return candidate;
     }
     return nil;
+}
+
+// What is attached to a window is behind every toplevel that is in front of that window. That is the order of a child
+// window or a sheet and the window it belongs to, but not of another window: it is shown in front of the windows of its
+// level and below. (A modal alert over a modal panel, which is the key window but too small for the alert, would
+// otherwise be attached to the document window behind the panel.)
+- (BOOL) mustBeInFrontOfAWindowOver: (WaylandWindow *) owner {
+    if (owner == [[_delegate parentWindow] _platformWindow] || owner == [[_delegate sheetParent] _platformWindow])
+        return NO;
+    for (NSNumber *number in [_display orderedWindowNumbers]) {
+        WaylandWindow *window = (WaylandWindow *) [WaylandWindow windowWithWindowNumber: [number integerValue]];
+        if (window == owner)
+            break;
+        if (window != self && [window isKindOfClass: [WaylandWindow class]] && [window isMapped] &&
+            window->_toplevel != NULL && window->_level <= _level)
+            return YES;
+    }
+    return NO;
 }
 
 // A toplevel that is not an application window (see DarlingWindowPresentation.h) is left out of the
@@ -1377,6 +1403,10 @@ static BOOL isRecent(uint64_t since) {
     if (_unmapPending)
         [self ensureMapped];
     if (_invalidated || [self isMenuBar] || ![self wantsLayerSurface]) {
+        // A popup keeps its parent for as long as it is mapped: one attached to another window since is shown anew.
+        id parent = [[_delegate parentWindow] _platformWindow];
+        if (_mapped && _genericPopup && parent != _popupParent && [parent isKindOfClass: [WaylandWindow class]])
+            [self mapAgain];
         [self ensureMapped];
         return;
     }
@@ -1510,13 +1540,11 @@ static BOOL isRecent(uint64_t since) {
 
 // Whether the window has a title bar (see -setTitlebarKind:).
 - (BOOL) hasTitlebar {
-    // A sheet is drawn over its window on macOS, but xdg-shell lets the compositor place every toplevel and
-    // gives a client no way to put one at a position over its parent. A sheet left without a frame then
-    // appears as a bare rectangle at a place of the compositor's choosing, which looks like a glitch. It is
-    // presented as what the compositor can show well: a dialog related to its window (see
-    // -updateLevelParent) with the compositor's frame.
+    // A sheet hangs from its window without a title bar, as on macOS, when it can be attached to it (see
+    // -ownerForAttachment). As a toplevel it is at a place of the compositor's choosing, where a bare rectangle looks
+    // like a glitch: it is presented as a dialog related to its window (see -updateLevelParent) with a frame.
     if ([_delegate respondsToSelector: @selector(isSheet)] && [(NSWindow *) _delegate isSheet])
-        return YES;
+        return ![self isSheetOf: _subsurfaceOwner];
     return _titlebarKind != kCGSToplevelTitlebarNone;
 }
 
@@ -1640,6 +1668,7 @@ static BOOL isRecent(uint64_t since) {
     BOOL wanted = [self wantsFullscreenOn: &output];
     if (wanted == [_cgsWindow toplevelFullscreenRequested])
         return;
+    _fullscreenBeforeShown = wanted && !_configured;
     // The window system window asks the compositor, and holds the drawing back until the compositor has answered (see
     // -toplevelFullscreenSettling).
     [(CGSWindowWayland *) _cgsWindow setToplevelFullscreen: wanted onOutput: output force: NO];
@@ -1728,6 +1757,9 @@ static BOOL isRecent(uint64_t since) {
 }
 
 - (void) updateDialogForToplevel {
+    // The window of the modal session; a sheet is modal to its own document only, so it is not one here.
+    if (_toplevel != NULL)
+        [_cgsWindow setToplevelModal: _delegate != nil && _delegate == [NSApp modalWindow]];
     BOOL dialog = _toplevel != NULL && [self isDialogToplevel] &&
                   _display->_dialogManager != NULL && [_cgsWindow toplevelParent] != nil;
     if (!dialog) {
@@ -2370,11 +2402,14 @@ static int32_t WaylandToplevelLimit(CGFloat limit, CGFloat decoration) {
         NSUInteger masks[] = {NSWindowStyleMaskClosable, NSWindowStyleMaskMiniaturizable,
                                NSWindowStyleMaskResizable};
         NSColor *colors[] = {[NSColor redColor], [NSColor yellowColor], [NSColor greenColor]};
-        for (int i = 0; i < 3; ++i) {
+        // As +[NSWindow standardWindowButton:forStyleMask:]: none of these bits, no buttons. Our sheets have none.
+        BOOL hasButtons = (_styleMask & (masks[0] | masks[1] | masks[2])) != 0;
+        for (int i = 0; hasButtons && i < 3; ++i) {
             [(_styleMask & masks[i] ? colors[i] : [NSColor grayColor]) set];
             [[NSBezierPath bezierPathWithOvalInRect: NSMakeRect(7 + i * 20, h + 8, 12, 12)] fill];
         }
-        [_title drawInRect: NSMakeRect(76, h + 6, MAX(0, w - 90), 18)
+        CGFloat titleX = hasButtons ? 76 : 7;
+        [_title drawInRect: NSMakeRect(titleX, h + 6, MAX(0, w - titleX - 14), 18)
            withAttributes: [NSDictionary dictionaryWithObjectsAndKeys: [NSFont systemFontOfSize: 12],
                                                                        NSFontAttributeName,
                                                                        _darkFrame ? [NSColor whiteColor] : [NSColor blackColor],
@@ -2488,6 +2523,12 @@ static void WaylandWindowToplevelEvent(CGSWindow *window, const CGSToplevelEvent
         break;
     case kCGSToplevelEventDismissed:
         [self dismissed];
+        break;
+    case kCGSToplevelEventModalCovered:
+        if (_mapped && !_invalidated && _delegate == [NSApp modalWindow]) {
+            [self mapAgain];
+            [_display flush];
+        }
         break;
     case kCGSToplevelEventInputMethodPreedit:
     case kCGSToplevelEventInputMethodCommit:
@@ -2765,6 +2806,15 @@ static void WaylandWindowToplevelEvent(CGSWindow *window, const CGSToplevelEvent
             _pendingWidth - (_clientDecorated ? 2 * WaylandBorder : 0),
             _pendingHeight - (_clientDecorated ? 2 * WaylandBorder + WaylandTitleHeight : 0),
             &width, &height);
+    // A window that is fullscreen from the start was never shown with a size of its own, so the size a compositor
+    // sends when it leaves fullscreen is not one it remembered: sway takes the title bar and borders it draws out of
+    // the window's size once more (a 400x300 window comes back as 396x276). The window's size from before wins, as
+    // one the application chose does.
+    if (_pendingFullscreen && _fullscreenBeforeShown) {
+        _fullscreenBeforeShown = NO;
+        WaylandFullscreenApplicationResized(&_fullscreenTracker,
+                                            _fullscreenTracker.savedWidth, _fullscreenTracker.savedHeight);
+    }
     // A window that cannot be resized keeps the size it asked for (its minimum and maximum size are both that
     // size). A compositor may still configure another one, for instance after the work area changed when a
     // layer-shell bar appeared; xdg-shell lets the client choose the surface size, and following the compositor
@@ -2990,6 +3040,9 @@ static void WaylandWindowToplevelEvent(CGSWindow *window, const CGSToplevelEvent
     // The window was ordered out since: the focus it had went away with it, and must not make it key now.
     if (activationChanged && activated && !_shouldBeMapped)
         return;
+    // The compositor activates no popup. One that was made the key window before it was shown becomes it now.
+    if (firstConfigure && _genericPopup && _keyRequested && [delegate canBecomeKeyWindow] && ![delegate isKeyWindow])
+        [self makeKey];
     if (activationChanged && activated) {
         [_display windowActivated: self];
         if ([delegate attachedSheet] != nil)

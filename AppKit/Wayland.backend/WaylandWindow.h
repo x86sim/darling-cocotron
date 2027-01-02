@@ -168,6 +168,8 @@ typedef enum {
     BOOL _pendingFullscreen, _fullscreenRecheckPending;
     BOOL _fullscreenReported;
     WaylandFullscreenTracker _fullscreenTracker;
+    // Fullscreen was asked for before the compositor ever configured the window (see -applyConfigure).
+    BOOL _fullscreenBeforeShown;
     BOOL _configureUpdatePending;
     NSUInteger _surfaceGeneration;
     CGRect _pendingDamage;           // backing-pixel region modified since last present; CGRectNull if none
@@ -313,6 +315,6 @@ typedef enum {
 - (void) setToplevelSession: (struct wl_proxy *) proxy;
 // The window's whole surface once it is attached to its owner (declared here so that a CGRect result is known to callers
 // that precede the definition).
-- (CGRect) surfaceRectForAttachment;
+- (CGRect) surfaceRectForAttachmentTo: (WaylandWindow *) owner;
 
 @end

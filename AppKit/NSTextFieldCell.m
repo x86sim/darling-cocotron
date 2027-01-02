@@ -40,6 +40,13 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 - (void) _validateEditing;
 @end
 
+// Used before its definition: GCC, which builds the PowerPC slice, has to know the return type.
+@interface NSTextFieldCell (RoundedBezelRect)
+- (NSRect) _aquaRoundedBezelRectForFrame: (NSRect) frame inView: (NSView *) control;
+- (NSRect) _textFrameForFrame: (NSRect) frame;
+- (NSSize) _textSize: (NSAttributedString *) value inSize: (NSSize) room;
+@end
+
 @implementation NSTextFieldCell
 
 NS_EXTRA_SYNTHESIZE_COPY(NSTextFieldCell, allowedInputSourceLocales, _allowedInputSourceLocales, NSArray *, allowedInputSourceLocales, setAllowedInputSourceLocales:)
@@ -156,8 +163,38 @@ NS_EXTRA_SYNTHESIZE_COPY(NSTextFieldCell, allowedInputSourceLocales, _allowedInp
     return [self initTextCell: @""];
 }
 
-// Stored only: the field editor has no marked-text notification to gate.
+// Whether the field editor tells of a change while text is marked too (NSTextView).
 // Not archived (Apple's keyed archive has no key for it).
+- (BOOL) wantsNotificationForMarkedText {
+    return NS_EXTRA(NSTextFieldCell, self)->_wantsNotificationForMarkedText;
+}
+
+- (BOOL) acceptsFirstResponder {
+    return ([self isEditable] || [self isSelectable]) && [super acceptsFirstResponder];
+}
+
+// QUIRK: the expansion frame of text that is cut off is one point larger than the cell needs, and starts where the text
+// does; a wrapping cell keeps its width and grows down. Not documented. Evidence: black-box observation on macOS 10.14.4
+// (tier 2). Test: tests/appkit-layout-controls-api.m
+- (NSRect) expansionFrameWithFrame: (NSRect) frame inView: (NSView *) view {
+    if (NSIsEmptyRect(frame) || [[self stringValue] length] == 0)
+        return NSZeroRect;
+    if ([self wraps]) {
+        CGFloat height = [self cellSizeForBounds: NSMakeRect(0, 0, NSWidth(frame), FLT_MAX)].height;
+        return height > NSHeight(frame) ? NSMakeRect(NSMinX(frame), NSMinY(frame), NSWidth(frame), height) : NSZeroRect;
+    }
+    NSSize size = [self cellSize];
+    if (size.width <= NSWidth(frame))
+        return NSZeroRect;
+    if ([self isBezeled] || [self isBordered]) {
+        NSRect inner = [self _valueRectForBounds: frame];
+        size.width -= NSWidth(frame) - NSWidth(inner);
+        size.height -= NSHeight(frame) - NSHeight(inner);
+        frame.origin = inner.origin;
+    }
+    return NSMakeRect(NSMinX(frame), NSMinY(frame), size.width + 1, size.height + 1);
+}
+
 - (void) setWantsNotificationForMarkedText: (BOOL) flag {
     NS_EXTRA(NSTextFieldCell, self)->_wantsNotificationForMarkedText = flag;
 }
@@ -276,7 +313,7 @@ NS_EXTRA_SYNTHESIZE_COPY(NSTextFieldCell, allowedInputSourceLocales, _allowedInp
 
         case NSTextFieldRoundedBezel:;
             CGFloat radius = rect.size.height / 2;
-            rect = NSInsetRect(rect, radius, 3);
+            rect = NSInsetRect([self _textFrameForFrame: rect], radius, 3);
             break;
         }
     } else if ([self isBordered])
@@ -285,6 +322,23 @@ NS_EXTRA_SYNTHESIZE_COPY(NSTextFieldCell, allowedInputSourceLocales, _allowedInp
         rect = NSInsetRect(rect, 2, 0);
 
     return rect;
+}
+
+// The frame a bezeled value is laid out in. A rounded or search bezel keeps its height in a taller frame: the text goes
+// inside it, so that the field editor does not cover it. Not so when the text wraps and two lines fit in the frame, or
+// when a line does not fit in the bezel (1 point over is allowed: a small rounded bezel leaves 13 for a line of 14).
+// GUESS: these two fallbacks; macOS has not been measured. Limit: only the cell's font is measured, not fonts of an
+// attributed value or placeholder.
+- (NSRect) _textFrameForFrame: (NSRect) frame {
+    NSRect bezel = [self _aquaRoundedBezelRectForFrame: frame inView: [self controlView]];
+    // what -_valueRectForBounds: takes off the height
+    CGFloat inset = [self bezelStyle] == NSTextFieldRoundedBezel ? 6 : ([[self font] pointSize] == 9 ? 4 : 5);
+
+    CGFloat line = [self _textSize: nil inSize: NSZeroSize].height;
+
+    if (([self wraps] && 2 * line <= NSHeight(frame) - inset) || line > NSHeight(bezel) - inset + 1)
+        return frame;
+    return bezel;
 }
 
 - (NSRect) titleRectForBounds: (NSRect) rect {
@@ -548,9 +602,15 @@ static BOOL drawsOpaqueBackground(NSTextFieldCell *cell) {
         return nil;
     NSMutableAttributedString *placeString = [[value mutableCopy] autorelease];
     [[placeString mutableString] setString: placeholder];
-    [placeString addAttribute: NSForegroundColorAttributeName
-                        value: [NSColor placeholderTextColor]
-                        range: NSMakeRange(0, [placeString length])];
+    // in the cell's font and alignment, as a value is: an empty value has no attributes to take them from
+    NSMutableParagraphStyle *style = [[[NSParagraphStyle defaultParagraphStyle] mutableCopy] autorelease];
+    [style setAlignment: [self alignment]];
+    [style setBaseWritingDirection: [self baseWritingDirection]];
+    NSMutableDictionary *attributes = [NSMutableDictionary dictionaryWithObjectsAndKeys:
+            [NSColor placeholderTextColor], NSForegroundColorAttributeName, style, NSParagraphStyleAttributeName, nil];
+    if ([self font] != nil)
+        [attributes setObject: [self font] forKey: NSFontAttributeName];
+    [placeString addAttributes: attributes range: NSMakeRange(0, [placeString length])];
     return placeString;
 }
 
@@ -567,20 +627,29 @@ static BOOL drawsOpaqueBackground(NSTextFieldCell *cell) {
 - (void) _setPlaceholderOfFieldEditor: (NSText *) editor {
     if (![editor isKindOfClass: [NSTextView class]])
         return;
-    NSMutableAttributedString *placeholder = [[[self _placeholderToDrawWithValue: [[[NSAttributedString alloc] init] autorelease]] mutableCopy] autorelease];
-    if (placeholder != nil && ![NS_EXTRA(NSTextFieldCell, self)->_placeholder isKindOfClass: [NSAttributedString class]]) {
-        // in the editor's font and alignment, where the text being typed appears
-        NSMutableParagraphStyle *style = [[[NSParagraphStyle defaultParagraphStyle] mutableCopy] autorelease];
-        [style setAlignment: [self alignment]];
-        [style setBaseWritingDirection: [self baseWritingDirection]];
-        [placeholder addAttribute: NSFontAttributeName value: [self font] range: NSMakeRange(0, [placeholder length])];
-        [placeholder addAttribute: NSParagraphStyleAttributeName value: style range: NSMakeRange(0, [placeholder length])];
-    }
+    NSAttributedString *placeholder = [self _placeholderToDrawWithValue: [[[NSAttributedString alloc] init] autorelease]];
     [(NSTextView *) editor _setPlaceholderForEmptyText: placeholder];
+}
+
+static NSTextAlignment resolvedFieldAlignment(NSTextFieldCell *cell, NSView *view) {
+    NSTextAlignment alignment = [cell alignment];
+    if (alignment == NSTextAlignmentNatural &&
+            [view isKindOfClass: [NSTextField class]] &&
+            [(NSTextField *)view resolvesNaturalAlignmentWithBaseWritingDirection]) {
+        NSWritingDirection direction = [cell baseWritingDirection];
+        if (direction == NSWritingDirectionLeftToRight)
+            return NSTextAlignmentLeft;
+        if (direction == NSWritingDirectionRightToLeft)
+            return NSTextAlignmentRight;
+    }
+    return alignment;
 }
 
 - (NSText *) setUpFieldEditorAttributes: (NSText *) editor {
     editor = [super setUpFieldEditorAttributes: editor];
+    NSTextAlignment alignment = resolvedFieldAlignment(self, [self controlView]);
+    if (alignment != [self alignment])
+        [editor setAlignment: alignment];
     [self _setPlaceholderOfFieldEditor: editor];
     return editor;
 }
@@ -601,6 +670,22 @@ static BOOL drawsOpaqueBackground(NSTextFieldCell *cell) {
         NSAttributedString *placeholder = [self _placeholderToDrawWithValue: drawValue];
         if (placeholder != nil)
             drawValue = placeholder;
+    }
+    NSTextAlignment alignment = resolvedFieldAlignment(self, control);
+    if (alignment != [self alignment] && [drawValue length] > 0) {
+        NSMutableAttributedString *resolved = [[drawValue mutableCopy] autorelease];
+        NSUInteger index = 0;
+        while (index < [resolved length]) {
+            NSRange range;
+            NSParagraphStyle *style = [resolved attribute: NSParagraphStyleAttributeName atIndex: index effectiveRange: &range];
+            if (style == nil || [style alignment] == NSTextAlignmentNatural) {
+                NSMutableParagraphStyle *newStyle = [[(style ?: [NSParagraphStyle defaultParagraphStyle]) mutableCopy] autorelease];
+                [newStyle setAlignment: alignment];
+                [resolved addAttribute: NSParagraphStyleAttributeName value: newStyle range: range];
+            }
+            index = NSMaxRange(range);
+        }
+        drawValue = resolved;
     }
     NSInteger maximumLines = NS_EXTRA(NSTextFieldCell, self)->_maximumNumberOfLines;
     BOOL hidden = NO;
